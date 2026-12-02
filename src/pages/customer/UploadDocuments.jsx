@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { documents } from '../../data/api';
 import { storageUsageKb } from '../../data/storage';
+import { uploadHint, useStorageStatus } from '../../data/fileStore';
 import { Alert, Card, Empty, Field, PageHeader, useAction } from '../../components/ui';
 import { dateTime, humanize } from '../../utils/format';
 
@@ -12,6 +13,7 @@ export default function UploadDocuments() {
   const [, refresh] = useState(0);
   const { msg, clear, busy, run } = useAction();
   const list = documents.my();
+  const store = useStorageStatus();
 
   const upload = async (e) => {
     e.preventDefault();
@@ -39,7 +41,7 @@ export default function UploadDocuments() {
           <Field label="Document type">
             <select className="input" value={type} onChange={(e) => setType(e.target.value)}>{TYPES.map((t) => <option key={t} value={t}>{humanize(t)}</option>)}</select>
           </Field>
-          <Field label="File" hint="PDF, JPG or PNG - max 1.5 MB">
+          <Field label="File" hint={uploadHint(store)}>
             <input className="input" type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={(e) => setFile(e.target.files?.[0] || null)} />
           </Field>
           <div><button className="btn btn-primary" disabled={!file || busy}>{busy ? 'Uploading...' : '📤 Upload'}</button></div>
@@ -48,7 +50,7 @@ export default function UploadDocuments() {
       {list.length === 0 ? <Empty title="No documents uploaded" /> : (
         <div className="card table-wrap">
           <table className="table">
-            <thead><tr><th>Type</th><th>File</th><th>Linked to</th><th>Size</th><th>Uploaded</th><th /></tr></thead>
+            <thead><tr><th>Type</th><th>File</th><th>Linked to</th><th>Size</th><th>Stored in</th><th>Uploaded</th><th /></tr></thead>
             <tbody>
               {list.map((d) => (
                 <tr key={d.id}>
@@ -56,6 +58,7 @@ export default function UploadDocuments() {
                   <td>{d.fileName}</td>
                   <td>{humanize(d.ownerType)}</td>
                   <td>{Math.ceil(d.size / 1024)} KB</td>
+                  <td>{d.blobName ? <span className="badge tone-blue">Azure Blob</span> : <span className="badge tone-gray">Browser</span>}</td>
                   <td>{dateTime(d.uploadedAt)}</td>
                   <td className="nowrap">
                     <button className="btn btn-secondary btn-sm" onClick={() => run(() => documents.open(d.id))}>Download</button>{' '}

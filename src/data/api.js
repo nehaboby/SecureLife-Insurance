@@ -3,6 +3,7 @@
 // but stores everything in the browser's localStorage.
 
 import { AppError, clearAll, newId, nextSequence, read, table, write } from './storage';
+import { blobLink, deleteBlob, storageStatus, uploadToBlob } from './fileStore';
 import { addDays, addMonths, addYears, ageOn, diffDays, lastMonths, monthKey, today } from './dates';
 import { calculatePremium, round2 } from './premium';
 import { CLAIM_TRANSITIONS, OPEN_CLAIM_STATUSES, POLICY_TRANSITIONS, claimType, claimTypesFor } from './claimTypes';
@@ -1047,16 +1048,25 @@ function dataUrlToBlob(dataUrl) {
 }
 
 export const documents = {
+  /** Saves to Azure Blob Storage when the AI server has it configured, otherwise into localStorage. */
   async upload(file, { ownerType = 'CUSTOMER', referenceId = null, documentType }) {
     const u = requireUser();
     if (!file) throw new AppError('Please choose a file');
     if (!ALLOWED_TYPES[file.type]) throw new AppError('Only PDF, JPG and PNG files are allowed');
-    if (file.size > MAX_UPLOAD_BYTES) throw new AppError('File is too large. Maximum 1.5 MB (browser storage limit).');
-    const dataUrl = await readFileAsDataUrl(file);
-    return T.documents.insert({
+    const store = await storageStatus();
+    const maxBytes = store.blob ? store.maxMb * 1024 * 1024 : MAX_UPLOAD_BYTES;
+    if (file.size > maxBytes) {
+      throw new AppError(store.blob ? `File is too large. Maximum ${store.maxMb} MB.` : 'File is too large. Maximum 1.5 MB (browser storage limit).');
+    }
+    const record = {
       id: newId(), ownerUserId: u.id, ownerType, referenceId, documentType: documentType || 'OTHER',
-      fileName: file.name.replace(/[^\w.\- ]/g, '_'), contentType: file.type, size: file.size, dataUrl, uploadedAt: now(),
-    });
+      fileName: file.name.replace(/[^\w.\- ]/g, '_'), contentType: file.type, size: file.size, uploadedAt: now(),
+    };
+    if (store.blob) {
+      const saved = await uploadToBlob(file, { ownerUserId: u.id, ownerType, documentType: record.documentType, referenceId });
+      return T.documents.insert({ ...record, storage: 'BLOB', blobName: saved.blobName, container: saved.container });
+    }
+    return T.documents.insert({ ...record, storage: 'LOCAL', dataUrl: await readFileAsDataUrl(file) });
   },
   my() {
     const u = requireUser();
@@ -1070,12 +1080,30 @@ export const documents = {
     if (u.role !== 'ADMIN' && d.ownerUserId !== u.id) throw new AppError('You can only delete your own documents');
     if (d.ownerType === 'CLAIM' && u.role !== 'ADMIN') throw new AppError('Documents attached to a claim cannot be deleted');
     T.documents.delete(id);
+    if (d.blobName) deleteBlob(d.blobName);
   },
   /** mode: "download" saves the file, "view" opens it in a new tab. */
-  open(id, mode = 'download') {
+  async open(id, mode = 'download') {
     const d = T.documents.find(id);
     if (!d) throw new AppError('Document not found');
     requireOwnerOrStaff(d.ownerUserId);
+    if (d.blobName) {
+      // Open the tab first (browsers block pop-ups opened after a network wait), then point it at the SAS link.
+      const tab = mode === 'view' ? window.open('', '_blank') : null;
+      try {
+        const link = await blobLink(d.blobName, d.fileName, mode);
+        if (tab) tab.location.href = link;
+        else {
+          const a = document.createElement('a');
+          a.href = link;
+          a.click();
+        }
+      } catch (e) {
+        tab?.close();
+        throw new AppError(e.message);
+      }
+      return;
+    }
     const url = URL.createObjectURL(dataUrlToBlob(d.dataUrl));
     if (mode === 'view') {
       window.open(url, '_blank', 'noopener');

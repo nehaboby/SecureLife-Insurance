@@ -1,9 +1,12 @@
 """SecureLife AI server: RAG chat over the policy knowledge base, using models deployed in Microsoft Foundry.
 
 Endpoints
-  GET  /api/health  -> is the server configured, how many chunks are indexed
-  POST /api/chat    -> streams the answer as NDJSON lines:
-                       {"type":"sources","sources":[...]}, {"type":"delta","text":"..."}, {"type":"done"}
+  GET    /api/health     -> is the server configured, how many chunks are indexed, is Blob Storage reachable
+  POST   /api/chat       -> streams the answer as NDJSON lines:
+                            {"type":"sources","sources":[...]}, {"type":"delta","text":"..."}, {"type":"done"}
+  POST   /api/files      -> uploads a customer/claim document to Blob Storage
+  GET    /api/files/link -> short-lived read-only link to one uploaded document
+  DELETE /api/files      -> deletes an uploaded document
 """
 from __future__ import annotations
 
@@ -12,12 +15,12 @@ import re
 import time
 from collections import OrderedDict
 
-from fastapi import FastAPI
+from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import config
+from . import config, storage
 from .rag import Retriever, async_client
 
 app = FastAPI(title="SecureLife AI server")
@@ -121,6 +124,7 @@ def _line(obj: dict) -> bytes:
 async def health():
     return {
         "ok": True,
+        "storage": storage.check(),
         "configured": config.is_configured(),
         "indexed_chunks": len(retriever.chunks),
         "chat_model": config.CHAT_DEPLOYMENT,
@@ -168,7 +172,7 @@ async def chat(req: ChatRequest):
             vector = await _embed(search_text)
             passages = retriever.search(search_text, vector, k=config.TOP_K, category=category)
             sources = [
-                {"n": i, "title": p["title"], "section": p["section"], "source": p["source"], "score": p["score"]}
+                {"n": i, "title": p["title"], "section": p["section"], "source": p["source"], "page": p.get("page"), "score": p["score"]}
                 for i, p in enumerate(passages, 1)
             ]
             yield _line({"type": "sources", "sources": sources})
@@ -208,3 +212,63 @@ async def chat(req: ChatRequest):
             yield _line({"type": "error", "message": msg})
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+# ----------------------------------------------------------------------------- Blob Storage: customer documents
+# Note: this demo app has no real login on the server (users live in the browser), so these endpoints trust the
+# owner id the app sends. In production, check a Microsoft Entra ID token here before every file operation.
+
+def _storage_error():
+    return JSONResponse(status_code=503, content={"detail": "Blob Storage is not configured on the AI server."})
+
+
+@app.post("/api/files")
+async def upload_file(
+    file: UploadFile = File(...),
+    ownerUserId: str = Form(...),
+    ownerType: str = Form("CUSTOMER"),
+    documentType: str = Form("OTHER"),
+    referenceId: str | None = Form(None),
+):
+    if not storage.is_configured():
+        return _storage_error()
+    content_type = (file.content_type or "").lower()
+    if content_type not in storage.ALLOWED_TYPES:
+        return JSONResponse(status_code=400, content={"detail": "Only PDF, JPG and PNG files are allowed"})
+    data = await file.read(config.MAX_UPLOAD_MB * 1024 * 1024 + 1)
+    if len(data) > config.MAX_UPLOAD_MB * 1024 * 1024:
+        return JSONResponse(status_code=413, content={"detail": f"File is too large. Maximum {config.MAX_UPLOAD_MB} MB."})
+    if not data:
+        return JSONResponse(status_code=400, content={"detail": "The file is empty"})
+    try:
+        saved = storage.upload_customer_file(
+            data, file.filename or "file", content_type, ownerUserId,
+            {"ownerType": ownerType, "documentType": documentType, "referenceId": referenceId,
+             "originalName": storage.safe_file_name(file.filename or "file")},
+        )
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse(status_code=502, content={"detail": f"Upload to Blob Storage failed: {str(e).splitlines()[0][:200]}"})
+    return {**saved, "fileName": storage.safe_file_name(file.filename or "file"), "contentType": content_type}
+
+
+@app.get("/api/files/link")
+async def file_link(blob: str, fileName: str = "document", mode: str = "download"):
+    if not storage.is_configured():
+        return _storage_error()
+    if not storage.valid_blob_name(blob):
+        return JSONResponse(status_code=400, content={"detail": "Invalid file reference"})
+    return {"url": storage.link(blob, fileName, download=(mode != "view")), "expiresInMinutes": 10}
+
+
+@app.delete("/api/files")
+async def delete_file(blob: str):
+    if not storage.is_configured():
+        return _storage_error()
+    if not storage.valid_blob_name(blob):
+        return JSONResponse(status_code=400, content={"detail": "Invalid file reference"})
+    try:
+        storage.delete_customer_file(blob)
+    except Exception as e:  # noqa: BLE001 - deleting a file that is already gone is fine
+        if "BlobNotFound" not in str(e):
+            return JSONResponse(status_code=502, content={"detail": str(e).splitlines()[0][:200]})
+    return {"deleted": True}

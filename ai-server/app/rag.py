@@ -49,37 +49,104 @@ def _frontmatter(raw: str) -> tuple[dict, str]:
     return meta, raw.strip()
 
 
-def load_chunks() -> list[Chunk]:
-    """Splits every Markdown file in knowledge/ at its '## ' headings, so each chunk is one whole section."""
+def _make_chunk(chunk_id: str, title: str, heading: str, content: str, meta: dict) -> Chunk:
+    # Title and heading are repeated in the text so every chunk makes sense on its own.
+    text = f"{title}\n{heading}\n{content}"
+    return Chunk(
+        id=chunk_id,
+        text=text,
+        meta={**meta, "title": title, "section": heading},
+        hash=hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+    )
+
+
+def _chunk_markdown(raw: str, source: str, default_title: str, extra: dict | None = None) -> list[Chunk]:
+    """Splits Markdown at its '## ' headings, so each chunk is one whole section."""
+    meta, body = _frontmatter(raw)
+    meta = {**(extra or {}), **{k: v for k, v in meta.items() if v}}
+    title = meta.get("title", default_title)
+    base = {"source": source, "category": meta.get("category"), "product": meta.get("product"), "type": meta.get("type", "doc")}
+    out = []
+    for n, section in enumerate(re.split(r"\n(?=## )", body)):
+        lines = section.strip().splitlines()
+        if not lines:
+            continue
+        has_heading = lines[0].startswith("#")
+        heading = lines[0].lstrip("#").strip() if has_heading else title
+        content = "\n".join(lines[1:] if has_heading else lines).strip()
+        if content:
+            out.append(_make_chunk(f"{source}#{n}", title, heading, content, base))
+    return out
+
+
+def _windows(text: str, size: int = 1200, overlap: int = 150) -> list[str]:
+    """Splits long plain text into overlapping pieces, breaking at paragraph or sentence ends where possible."""
+    text = re.sub(r"[ \t]+", " ", text).strip()
+    pieces, start = [], 0
+    while start < len(text):
+        end = min(len(text), start + size)
+        if end < len(text):
+            cut = max(text.rfind("\n\n", start, end), text.rfind(". ", start, end))
+            if cut > start + size // 2:
+                end = cut + 1
+        pieces.append(text[start:end].strip())
+        if end >= len(text):
+            break
+        start = max(end - overlap, start + 1)
+    return [p for p in pieces if p]
+
+
+def _chunk_pdf(data: bytes, source: str, title: str, base: dict) -> list[Chunk]:
+    """Extracts text page by page, so every chunk can be cited with its page number."""
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    out = []
+    for page_no, page in enumerate(PdfReader(BytesIO(data)).pages, 1):
+        text = (page.extract_text() or "").strip()
+        for i, piece in enumerate(_windows(text)):
+            out.append(_make_chunk(f"{source}#p{page_no}-{i}", title, f"Page {page_no}", piece, {**base, "page": page_no}))
+    return out
+
+
+def load_local_chunks() -> list[Chunk]:
     chunks: list[Chunk] = []
     for path in sorted(config.KNOWLEDGE_DIR.rglob("*.md")):
-        meta, body = _frontmatter(path.read_text(encoding="utf-8"))
-        title = meta.get("title", path.stem)
         source = path.relative_to(config.KNOWLEDGE_DIR).as_posix()
-        sections = re.split(r"\n(?=## )", body)
-        for n, section in enumerate(sections):
-            lines = section.strip().splitlines()
-            if not lines:
-                continue
-            heading = lines[0].lstrip("#").strip() if lines[0].startswith("#") else title
-            content = "\n".join(lines[1:] if lines[0].startswith("#") else lines).strip()
-            if not content:
-                continue
-            # Title and heading are repeated in the text so every chunk makes sense on its own.
-            text = f"{title}\n{heading}\n{content}"
-            chunks.append(Chunk(
-                id=f"{source}#{n}",
-                text=text,
-                meta={
-                    "source": source,
-                    "title": title,
-                    "section": heading,
-                    "category": meta.get("category"),
-                    "product": meta.get("product"),
-                    "type": meta.get("type", "doc"),
-                },
-                hash=hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
-            ))
+        chunks += _chunk_markdown(path.read_text(encoding="utf-8"), source, path.stem)
+    return chunks
+
+
+def load_blob_chunks(verbose: bool = True) -> list[Chunk]:
+    """Reads every PDF, Markdown and text file in the policy-knowledge container.
+    A folder prefix sets the category (HEALTH/careshield-wording.pdf); blob metadata 'title' sets the title."""
+    from . import storage
+
+    chunks: list[Chunk] = []
+    for item in storage.list_knowledge():
+        name = item["name"]
+        parts = name.split("/")
+        category = parts[0].upper() if len(parts) > 1 and parts[0].upper() in {"LIFE", "HEALTH", "VEHICLE", "HOME", "TRAVEL"} else None
+        title = item["metadata"].get("title") or re.sub(r"[-_]+", " ", parts[-1].rsplit(".", 1)[0]).strip().title()
+        source = f"blob:{config.BLOB_KNOWLEDGE_CONTAINER}/{name}"
+        base = {"source": source, "category": category, "product": None, "type": "blob"}
+        data = storage.download_knowledge(name)
+        try:
+            if name.lower().endswith(".pdf"):
+                found = _chunk_pdf(data, source, title, base)
+            elif name.lower().endswith(".md"):
+                found = _chunk_markdown(data.decode("utf-8", "replace"), source, title, {"category": category, "title": title})
+            else:
+                found = [_make_chunk(f"{source}#{i}", title, title, piece, base)
+                         for i, piece in enumerate(_windows(data.decode("utf-8", "replace")))]
+        except Exception as e:  # noqa: BLE001 - one broken file should not stop the whole ingest
+            print(f"  skipped {name}: {e}")
+            continue
+        if verbose:
+            note = "" if found else "  (no text found - scanned PDF? see README)"
+            print(f"  blob {name}: {len(found)} chunks{note}")
+        chunks += found
     return chunks
 
 
@@ -95,9 +162,16 @@ def async_client() -> AsyncOpenAI:
 
 # ----------------------------------------------------------------------------- indexing
 
-def build_index(verbose: bool = True) -> dict:
+def build_index(verbose: bool = True, include_blob: bool = True) -> dict:
     """Embeds new or changed chunks only; unchanged chunks keep their stored vectors."""
-    chunks = load_chunks()
+    from . import storage
+
+    chunks = load_local_chunks()
+    blob_count = 0
+    if include_blob and storage.is_configured():
+        blob_chunks = load_blob_chunks(verbose)
+        blob_count = len(blob_chunks)
+        chunks += blob_chunks
     old: dict[str, list[float]] = {}
     if config.INDEX_FILE.exists():
         stored = json.loads(config.INDEX_FILE.read_text(encoding="utf-8"))
@@ -125,7 +199,7 @@ def build_index(verbose: bool = True) -> dict:
         "chunks": [{"id": c.id, "hash": c.hash, "text": c.text, "meta": c.meta, "vector": c.vector} for c in chunks],
     }
     config.INDEX_FILE.write_text(json.dumps(data), encoding="utf-8")
-    return {"chunks": len(chunks), "embedded": len(todo), "reused": len(chunks) - len(todo)}
+    return {"chunks": len(chunks), "embedded": len(todo), "reused": len(chunks) - len(todo), "from_blob": blob_count}
 
 
 # ----------------------------------------------------------------------------- retrieval

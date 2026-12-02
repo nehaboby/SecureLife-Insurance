@@ -30,7 +30,11 @@ EMBEDDING_DEPLOYMENT = os.getenv("EMBEDDING_DEPLOYMENT", "text-embedding-3-small
 TOP_K = int(os.getenv("TOP_K", "5"))
 MIN_SCORE = float(os.getenv("MIN_SCORE", "0.25"))
 ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
-
+# Azure Blob Storage (optional). Without it uploads stay in the browser and only knowledge/ is indexed.
+AZURE_STORAGE_CONNECTION_STRING = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "").strip()
+BLOB_UPLOADS_CONTAINER = os.getenv("BLOB_UPLOADS_CONTAINER", "claim-documents").strip()
+BLOB_KNOWLEDGE_CONTAINER = os.getenv("BLOB_KNOWLEDGE_CONTAINER", "policy-knowledge").strip()
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "10"))
 KNOWLEDGE_DIR = BASE_DIR / "knowledge"
 INDEX_FILE = BASE_DIR / "index" / "index.json"
 

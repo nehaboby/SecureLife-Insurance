@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { uploadHint, useStorageStatus } from '../data/fileStore';
 import { claims, documents } from '../data/api';
 import { Alert, Field } from './ui';
 import { humanize } from '../utils/format';
@@ -35,6 +36,7 @@ export function ClaimUploader({ claim, onUploaded }) {
   const [file, setFile] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const store = useStorageStatus();
 
   const upload = async (e) => {
     e.preventDefault();
@@ -65,7 +67,7 @@ export function ClaimUploader({ claim, onUploaded }) {
             {types.map((t) => <option key={t} value={t}>{humanize(t)}</option>)}
           </select>
         </Field>
-        <Field label="File" hint="PDF, JPG or PNG - max 1.5 MB">
+        <Field label="File" hint={uploadHint(store)}>
           <input className="input" type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={(e) => setFile(e.target.files?.[0] || null)} />
         </Field>
       </div>
