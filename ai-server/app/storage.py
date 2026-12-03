@@ -93,6 +93,11 @@ def link(blob_name: str, file_name: str, download: bool, minutes: int = 10) -> s
     return f"{container(config.BLOB_UPLOADS_CONTAINER).get_blob_client(blob_name).url}?{sas}"
 
 
+def download_customer_file(blob_name: str) -> bytes:
+    """Used by the AI claim assessment to read an uploaded claim document."""
+    return container(config.BLOB_UPLOADS_CONTAINER).download_blob(blob_name).readall()
+
+
 def delete_customer_file(blob_name: str) -> None:
     container(config.BLOB_UPLOADS_CONTAINER).delete_blob(blob_name, delete_snapshots="include")
 

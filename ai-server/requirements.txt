@@ -6,3 +6,4 @@ numpy>=1.26
 azure-storage-blob>=12.20
 python-multipart>=0.0.9
 pypdf>=5.0
+pillow>=10.0

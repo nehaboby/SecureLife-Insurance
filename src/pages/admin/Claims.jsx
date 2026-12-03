@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { claims } from '../../data/api';
+import { AI_ASSESSABLE, claims } from '../../data/api';
 import { PageHeader, StatusBadge } from '../../components/ui';
 import { dateTime, humanize, money } from '../../utils/format';
 
+const AI_TONE = { APPROVE: 'green', REJECT: 'red', NEEDS_MORE_INFO: 'amber' };
 const STATUSES = ['', 'SUBMITTED', 'UNDER_REVIEW', 'DOCUMENTS_REQUIRED', 'DOCUMENTS_SUBMITTED', 'APPROVED', 'PROCESSING', 'SETTLED', 'REJECTED', 'CLOSED'];
 
 export default function Claims() {
@@ -15,7 +16,7 @@ export default function Claims() {
 
   return (
     <>
-      <PageHeader title="Manage claims" subtitle="Review documents, verify, approve or reject claims." />
+      <PageHeader title="Manage claims" subtitle="Review documents, run the AI assessment, verify, approve or reject claims." />
       <div className="chips mb-2">
         {STATUSES.map((s) => <button key={s || 'all'} className={`chip ${status === s ? 'active' : ''}`} onClick={() => setParams(s ? { status: s } : {})}>{s ? humanize(s) : 'All'}</button>)}
       </div>
@@ -28,7 +29,7 @@ export default function Claims() {
       </div>
       <div className="card table-wrap">
         <table className="table">
-          <thead><tr><th>Claim no.</th><th>Type</th><th>Policy</th><th>Customer</th><th className="right">Claimed</th><th className="right">Approved</th><th>Filed</th><th>Status</th></tr></thead>
+          <thead><tr><th>Claim no.</th><th>Type</th><th>Policy</th><th>Customer</th><th className="right">Claimed</th><th className="right">Approved</th><th>Filed</th><th>Status</th><th>AI</th></tr></thead>
           <tbody>
             {list.map((c) => (
               <tr key={c.id}>
@@ -40,6 +41,7 @@ export default function Claims() {
                 <td className="right">{c.approvedAmount ? money(c.approvedAmount) : '-'}</td>
                 <td className="tiny nowrap">{dateTime(c.createdAt)}</td>
                 <td><StatusBadge status={c.status} />{c.verified && <span className="sub text-green">✓ verified</span>}</td>
+                <td className="tiny">{c.aiAssessment ? <><span className={`badge tone-${AI_TONE[c.aiAssessment.recommendation]}`}>{humanize(c.aiAssessment.recommendation)}</span><span className="sub">{c.aiAssessment.outcome === 'AUTO_APPROVED' ? 'auto-approved' : `${Math.round(c.aiAssessment.confidence * 100)}%${AI_ASSESSABLE.includes(c.status) ? ' · needs officer' : ''}`}</span></> : <span className="muted">-</span>}</td>
               </tr>
             ))}
           </tbody>

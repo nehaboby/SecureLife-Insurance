@@ -4,6 +4,7 @@
 
 import { AppError, clearAll, newId, nextSequence, read, table, write } from './storage';
 import { blobLink, deleteBlob, storageStatus, uploadToBlob } from './fileStore';
+import { assessClaimWithAi } from './aiClient';
 import { addDays, addMonths, addYears, ageOn, diffDays, lastMonths, monthKey, today } from './dates';
 import { calculatePremium, round2 } from './premium';
 import { CLAIM_TRANSITIONS, OPEN_CLAIM_STATUSES, POLICY_TRANSITIONS, claimType, claimTypesFor } from './claimTypes';
@@ -803,6 +804,14 @@ export const payments = {
 
 const TERM_ONLY = ['LIFE_TERM', 'LIFE_GROUP'];
 
+/**
+ * When the AI may approve a claim on its own. Anything outside these limits - and every rejection or partial
+ * payment - waits for a Claims Officer. Set enabled: false to make every AI result a recommendation only.
+ */
+export const AI_AUTO_APPROVE = { enabled: true, maxAmount: 100000, minConfidence: 0.85 };
+export const AI_ASSESSABLE = ['SUBMITTED', 'UNDER_REVIEW', 'DOCUMENTS_SUBMITTED'];
+const AI_ACTOR = { id: null, role: 'AI_ASSESSOR' };
+
 function moveClaim(c, to, by, remarks) {
   if (!CLAIM_TRANSITIONS[c.status].includes(to)) throw new AppError(`Claim cannot move from ${c.status} to ${to}`);
   c.history = [...c.history, { from: c.status, to, by: by.id, byRole: by.role, remarks, at: now() }];
@@ -814,7 +823,95 @@ function missingDocuments(c) {
   return [...new Set([...c.requiredDocuments, ...c.additionalDocumentsRequested])].filter((d) => !uploaded.has(d));
 }
 
-const decorateClaim = (c) => ({ ...c, missingDocuments: missingDocuments(c), claimTypeLabel: claimType(c.claimType)?.label });
+function decorateClaim(c) {
+  const out = { ...c, missingDocuments: missingDocuments(c), claimTypeLabel: claimType(c.claimType)?.label };
+  const u = currentUser();
+  if (!u || !isStaff(u)) {
+    // AI findings are internal working notes: customers only see the decision a person (or the guardrails) made.
+    delete out.aiAssessment;
+    delete out.aiAssessments;
+    delete out.rejectionReview;
+  }
+  return out;
+}
+
+function approveClaim(c, amount, remarks, by) {
+  c.approvedAmount = amount;
+  c.adminRemarks = remarks || '';
+  moveClaim(c, 'APPROVED', by, `Approved for ${money(amount)}${remarks ? `. ${remarks}` : ''}`);
+  notify(c.customerId, 'CLAIM', `Claim approved: ${c.claimNumber}`,
+    `Your claim ${c.claimNumber} has been approved for ${money(amount)}. Settlement will be processed shortly.`, 'CLAIM', c.id);
+}
+
+/** Everything the AI assessor gets to see. Contact details (email, phone, street address) are left out. */
+function claimFileForAi(c) {
+  const p = T.policies.find(c.policyId) || {};
+  const cust = T.users.find(c.customerId) || {};
+  const label = (code) => claimType(code)?.label || code;
+  return {
+    claim: {
+      claimNumber: c.claimNumber, claimType: c.claimType, claimTypeLabel: label(c.claimType), status: c.status,
+      incidentDate: c.incidentDate, incidentLocation: c.incidentLocation, description: c.description,
+      hospitalName: c.hospitalName, insuredName: c.insuredName, claimedAmount: c.claimedAmount, filedAt: c.createdAt,
+      requiredDocuments: [...new Set([...c.requiredDocuments, ...c.additionalDocumentsRequested])],
+      missingDocuments: missingDocuments(c),
+    },
+    policy: {
+      policyNumber: p.policyNumber, productName: p.productName, productCode: p.productCode, categoryCode: p.categoryCode,
+      status: p.status, startDate: p.startDate, endDate: p.endDate, sumInsured: p.sumInsured, premiumAmount: p.premiumAmount,
+      paymentFrequency: p.paymentFrequency, nextDueDate: p.nextDueDate, insured: p.insured, riskDetails: p.riskDetails,
+      statusHistory: (p.history || []).map((h) => ({ to: h.to, at: h.at, remarks: h.remarks })),
+    },
+    customer: {
+      customerCode: cust.customerCode, fullName: cust.fullName, dateOfBirth: cust.dateOfBirth,
+      age: cust.dateOfBirth ? ageOn(cust.dateOfBirth) : null, gender: cust.gender, occupation: cust.occupation,
+      city: cust.city, state: cust.state, kycStatus: cust.kycStatus, customerSince: cust.createdAt, accountActive: cust.active,
+    },
+    previousClaims: T.claims.where((x) => x.customerId === c.customerId && x.id !== c.id)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((x) => ({
+        claimNumber: x.claimNumber, claimTypeLabel: label(x.claimType), policyNumber: x.policyNumber, status: x.status,
+        incidentDate: x.incidentDate, filedAt: x.createdAt, claimedAmount: x.claimedAmount, approvedAmount: x.approvedAmount,
+        rejectionReason: x.rejectionReason || null, hospitalName: x.hospitalName, description: (x.description || '').slice(0, 300),
+      })),
+    documents: c.documents.map((ref) => {
+      const d = T.documents.find(ref.documentId) || {};
+      return {
+        documentId: String(ref.documentId), documentType: ref.documentType, fileName: ref.fileName,
+        contentType: d.contentType || '', blobName: d.blobName || null, dataUrl: d.blobName ? null : d.dataUrl || null,
+      };
+    }),
+  };
+}
+
+/** Reasons the AI result may not be applied without a person. Empty list = safe to auto-approve. */
+function autoApproveBlockers(c, a, snapshot) {
+  if (a.recommendation !== 'APPROVE') {
+    return [`AI recommends ${a.recommendation.replace(/_/g, ' ').toLowerCase()} - a Claims Officer decides`];
+  }
+  const b = [];
+  const missing = missingDocuments(c);
+  if (!AI_AUTO_APPROVE.enabled) b.push('Automatic approval is turned off');
+  if (c.status !== snapshot.status || c.documents.length !== snapshot.documents) b.push('The claim changed while it was being assessed');
+  if (!AI_ASSESSABLE.includes(c.status)) b.push(`Claim is ${c.status.replace(/_/g, ' ').toLowerCase()}`);
+  if (missing.length) b.push(`Missing documents: ${missing.join(', ')}`);
+  if (!c.documents.length) b.push('No documents were uploaded');
+  const unread = a.documentsRead.filter((d) => !d.read);
+  if (unread.length) b.push(`AI could not read: ${unread.map((d) => d.fileName).join(', ')}`);
+  if (a.confidence < AI_AUTO_APPROVE.minConfidence) {
+    b.push(`Confidence ${Math.round(a.confidence * 100)}% is below ${Math.round(AI_AUTO_APPROVE.minConfidence * 100)}%`);
+  }
+  if (a.redFlags.length) b.push(`${a.redFlags.length} red flag(s) raised`);
+  const weak = a.checks.filter((k) => k.result === 'FAIL' || k.result === 'CONCERN');
+  if (weak.length) b.push(`Concerns in: ${weak.map((k) => k.area.replace(/_/g, ' ').toLowerCase()).join(', ')}`);
+  if (!(a.recommendedAmount > 0)) b.push('No payable amount recommended');
+  else if (a.recommendedAmount < c.claimedAmount) {
+    b.push(`Partial payment (${money(a.recommendedAmount)} of ${money(c.claimedAmount)}) needs an officer`);
+  }
+  if (a.recommendedAmount > c.claimedAmount || a.recommendedAmount > c.sumInsured) b.push('Recommended amount is above the claimed amount or sum insured');
+  if (a.recommendedAmount > AI_AUTO_APPROVE.maxAmount) b.push(`Amount is above the automatic approval limit of ${money(AI_AUTO_APPROVE.maxAmount)}`);
+  return b;
+}
 
 function saveClaim(c) {
   return decorateClaim(T.claims.update(c.id, c));
@@ -981,18 +1078,52 @@ export const claims = {
     if (!(amount > 0)) throw new AppError('Approved amount must be greater than 0');
     if (amount > c.claimedAmount) throw new AppError('Approved amount cannot exceed the claimed amount');
     if (amount > c.sumInsured) throw new AppError('Approved amount cannot exceed the sum insured');
-    c.approvedAmount = amount;
-    c.adminRemarks = remarks || '';
-    moveClaim(c, 'APPROVED', u, `Approved for ${money(amount)}${remarks ? `. ${remarks}` : ''}`);
-    notify(c.customerId, 'CLAIM', `Claim approved: ${c.claimNumber}`,
-      `Your claim ${c.claimNumber} has been approved for ${money(amount)}. Settlement will be processed shortly.`, 'CLAIM', c.id);
+    approveClaim(c, amount, remarks, u);
     return saveClaim(c);
   },
 
-  reject(id, reason) {
+  /**
+   * Runs the AI assessment. An APPROVE that clears every guardrail is applied straight away; any other result
+   * (reject, partial payment, more information, low confidence) is stored for a Claims Officer to decide.
+   */
+  async aiAssess(id) {
+    const u = requireUser(['ADMIN']);
+    const before = findClaim(id);
+    if (!AI_ASSESSABLE.includes(before.status)) {
+      throw new AppError('Only claims that are submitted, under review or with documents submitted can be assessed');
+    }
+    const snapshot = { status: before.status, documents: before.documents.length };
+    const result = await assessClaimWithAi(claimFileForAi(before));
+
+    const c = findClaim(id); // re-read: the claim may have changed during the call
+    const assessment = { ...result, assessedAt: now(), runBy: u.id, autoApproveLimits: { ...AI_AUTO_APPROVE } };
+    assessment.blockers = autoApproveBlockers(c, assessment, snapshot);
+    assessment.outcome = assessment.blockers.length ? 'AWAITING_OFFICER' : 'AUTO_APPROVED';
+    c.aiAssessment = assessment;
+    c.aiAssessments = [...(c.aiAssessments || []), {
+      at: assessment.assessedAt, runBy: u.id, recommendation: assessment.recommendation, confidence: assessment.confidence,
+      recommendedAmount: assessment.recommendedAmount, outcome: assessment.outcome, model: assessment.model,
+    }];
+
+    if (assessment.outcome === 'AUTO_APPROVED') {
+      const pct = Math.round(assessment.confidence * 100);
+      if (c.status === 'SUBMITTED') moveClaim(c, 'UNDER_REVIEW', AI_ACTOR, 'Claim taken up for automated assessment');
+      c.verified = true;
+      c.verificationNotes = `Checked by AI assessment (confidence ${pct}%, all documents read, no red flags)`;
+      approveClaim(c, assessment.recommendedAmount, 'Approved automatically after AI assessment of your documents', AI_ACTOR);
+    }
+    return saveClaim(c);
+  },
+
+  /** reviewedAi: the officer confirms they checked the documents themselves when the AI recommended rejection. */
+  reject(id, reason, { reviewedAi = false } = {}) {
     const u = requireUser(['ADMIN']);
     const c = findClaim(id);
     if (!reason || reason.trim().length < 10) throw new AppError('Please give a reason (at least 10 characters)');
+    if (c.aiAssessment?.recommendation === 'REJECT' && !reviewedAi) {
+      throw new AppError('The AI recommended rejection. Confirm that you checked the documents and the reason yourself before rejecting.');
+    }
+    c.rejectionReview = { by: u.id, at: now(), aiRecommendation: c.aiAssessment?.recommendation || null };
     c.rejectionReason = reason.trim();
     moveClaim(c, 'REJECTED', u, reason.trim());
     notify(c.customerId, 'CLAIM', `Claim rejected: ${c.claimNumber}`,

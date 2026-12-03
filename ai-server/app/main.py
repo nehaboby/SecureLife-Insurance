@@ -4,6 +4,7 @@ Endpoints
   GET    /api/health     -> is the server configured, how many chunks are indexed, is Blob Storage reachable
   POST   /api/chat       -> streams the answer as NDJSON lines:
                             {"type":"sources","sources":[...]}, {"type":"delta","text":"..."}, {"type":"done"}
+  POST   /api/claims/assess -> AI claim assessment (recommendation only; see app/claims_ai.py)
   POST   /api/files      -> uploads a customer/claim document to Blob Storage
   GET    /api/files/link -> short-lived read-only link to one uploaded document
   DELETE /api/files      -> deletes an uploaded document
@@ -20,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import config, storage
+from . import claims_ai, config, storage
 from .rag import Retriever, async_client
 
 app = FastAPI(title="SecureLife AI server")
@@ -212,6 +213,30 @@ async def chat(req: ChatRequest):
             yield _line({"type": "error", "message": msg})
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+# ----------------------------------------------------------------------------- AI claim assessment
+
+@app.post("/api/claims/assess")
+async def assess_claim(req: claims_ai.AssessRequest):
+    """Returns a recommendation. It never changes the claim: the app applies guardrails and a person decides rejections."""
+    if client is None:
+        return JSONResponse(status_code=503, content={"detail": "The AI server is not configured. Fill in ai-server/.env and restart it."})
+    try:
+        started = time.perf_counter()
+        result = await claims_ai.assess(req, client, _embed, retriever)
+        return {**result, "ms": round((time.perf_counter() - started) * 1000)}
+    except Exception as e:  # noqa: BLE001 - give the officer a readable reason
+        msg = str(e).splitlines()[0][:300] if str(e) else type(e).__name__
+        if "DeploymentNotFound" in msg or "404" in msg:
+            msg = "Model deployment not found. Check CHAT_DEPLOYMENT in ai-server/.env."
+        elif "401" in msg or "Access denied" in msg:
+            msg = "Foundry rejected the API key. Check FOUNDRY_API_KEY in ai-server/.env."
+        elif "content_filter" in msg or "ResponsibleAIPolicyViolation" in msg:
+            msg = "The content safety filter blocked this claim's documents. Please assess it manually."
+        elif "image" in msg.lower() and ("support" in msg.lower() or "invalid" in msg.lower()):
+            msg = f"The chat model could not read the document images ({msg}). Use a vision-capable deployment such as gpt-4.1-mini."
+        return JSONResponse(status_code=502, content={"detail": f"AI assessment failed: {msg}"})
 
 
 # ----------------------------------------------------------------------------- Blob Storage: customer documents

@@ -55,6 +55,21 @@ Check the server alone at http://localhost:8000/api/health or http://localhost:8
 - If you change the plan catalog in the React app, regenerate the plan files from the project root: `node ai-server/scripts/export_knowledge.mjs`
 - Then run `python ingest.py` again. Only changed sections are re-embedded. Restart the server (or POST /api/reload).
 
+## AI claim assessment
+
+On an admin claim page, **Run AI assessment** sends the claim to `POST /api/claims/assess` (code in `app/claims_ai.py`).
+The model gets the customer profile (no email, phone or street address), the policy and its status history, the
+customer's previous claims, the matching policy passages from the RAG index, and the uploaded documents: PDF text,
+scanned PDF page images and photos. `CHAT_DEPLOYMENT` must be a vision-capable model such as gpt-4.1-mini.
+
+It returns APPROVE, REJECT or NEEDS_MORE_INFO, with a confidence, a payable amount, a finding for each area
+(customer, policy, medical, incident reports, claim history, amount), red flags and the documents it could not read.
+The server only recommends. The app (`AI_AUTO_APPROVE` in `src/data/api.js`) applies an approval automatically
+only when it is for the full claimed amount, at or below the limit (default Rs 1,00,000), with confidence of at least 85%,
+every required document present and readable, and no concerns or red flags. **The AI never rejects a claim.**
+Rejections, partial payments and anything uncertain wait for a Claims Officer, who must confirm they checked the
+documents before rejecting a claim the AI recommended rejecting. Set `enabled: false` to make every result a recommendation only.
+
 ## Troubleshooting
 
 | Message | Fix |

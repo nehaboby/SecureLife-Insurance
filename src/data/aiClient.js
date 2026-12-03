@@ -60,6 +60,29 @@ export async function streamChat({ question, history, customer, signal }, { onSo
   return result;
 }
 
+/** Sends one claim file to the AI server and returns its recommendation (it changes nothing by itself). */
+export async function assessClaimWithAi(payload) {
+  let res;
+  try {
+    res = await fetch('/api/claims/assess', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new Error('Cannot reach the AI server. Start it with: cd ai-server, then python -m uvicorn app.main:app --port 8000');
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    if (body.detail) throw new Error(typeof body.detail === 'string' ? body.detail : 'The claim data was rejected by the AI server');
+    if ([500, 502, 503, 504].includes(res.status)) {
+      throw new Error('Cannot reach the AI server. Start it with: cd ai-server, then python -m uvicorn app.main:app --port 8000');
+    }
+    throw new Error(`AI server error (${res.status})`);
+  }
+  return res.json();
+}
+
 /** The logged-in customer's policies and claims, trimmed to what the assistant needs. */
 export function customerContext(user, policies, claims) {
   if (!user) return null;
