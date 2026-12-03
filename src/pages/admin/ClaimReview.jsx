@@ -4,6 +4,8 @@ import { AI_ASSESSABLE, AI_AUTO_APPROVE, claims, documents } from '../../data/ap
 import { useAuth } from '../../context/AuthContext';
 import { Alert, Card, Details, Field, Modal, PageHeader, StatusBadge, Timeline, useAction, useLoad } from '../../components/ui';
 import { ClaimProgress } from '../../components/ClaimParts';
+import { CoverMeter, QuoteBreakdown } from '../../components/ClaimQuoteParts';
+import { DocumentCheck, PolicyValidation } from '../../components/Validation';
 import { date, dateTime, humanize, money } from '../../utils/format';
 
 const REC_TONE = { APPROVE: 'green', REJECT: 'red', NEEDS_MORE_INFO: 'amber' };
@@ -26,12 +28,17 @@ export default function ClaimReview() {
   const [docs, setDocs] = useState('');
   const [reviewedAi, setReviewedAi] = useState(false);
   const [assessing, setAssessing] = useState(false);
+  const [checking, setChecking] = useState(null);
 
   if (claim.error) return <Alert>{claim.error}</Alert>;
   if (!claim.data) return null;
   const c = claim.data;
   const s = c.status;
   const ai = c.aiAssessment;
+  let quote = null;
+  try {
+    quote = claims.quote(c.policyId, { claimType: c.claimType, claimedAmount: c.claimedAmount, incidentDate: c.incidentDate, excludeClaimId: c.id });
+  } catch { /* policy removed */ }
 
   const act = async (fn, success) => {
     const updated = await run(fn, success);
@@ -57,6 +64,19 @@ export default function ClaimReview() {
       : 'AI assessment ready. This claim needs your decision.'));
     setAssessing(false);
   };
+  /** Runs document validation on one document, or on every document not yet checked. */
+  const checkDocs = async (ids) => {
+    clear();
+    for (const docId of ids) {
+      setChecking(docId);
+      // eslint-disable-next-line no-await-in-loop -- one at a time keeps within the AI server's rate limit
+      const updated = await run(() => claims.validateDocument(c.id, docId));
+      if (updated) claim.setData(updated);
+    }
+    setChecking(null);
+  };
+  const unchecked = c.documents.filter((d) => !d.validation || d.validation.unavailable).map((d) => d.documentId);
+  const policyCheck = (() => { try { return claims.policyValidation(c.id); } catch { return null; } })();
   const decidable = ['UNDER_REVIEW', 'DOCUMENTS_SUBMITTED'].includes(s);
   const rejectable = ['SUBMITTED', 'UNDER_REVIEW', 'DOCUMENTS_REQUIRED', 'DOCUMENTS_SUBMITTED'].includes(s);
   const aiWantsReject = ai?.recommendation === 'REJECT';
@@ -110,19 +130,39 @@ export default function ClaimReview() {
             ]} />
             <p className="info-box small mt-2 pre">{c.description}</p>
           </Card>
-          <Card title="Review claim documents">
+          {quote && (
+            <Card title="Claim quotation" actions={<span className="tiny muted">remaining cover, co-pay, sub-limits, waiting period</span>}>
+              <CoverMeter q={quote} />
+              <div className="mt-2"><QuoteBreakdown q={quote} /></div>
+            </Card>
+          )}
+          <Card title="Policy validation" actions={<span className="tiny muted">policy in force, premium, cover, duplicates, KYC</span>}>
+            <PolicyValidation v={policyCheck} />
+            {c.policyValidation && c.policyValidation.result !== policyCheck?.result && (
+              <p className="tiny muted mt-1">At filing the result was: {c.policyValidation.result}.</p>
+            )}
+          </Card>
+          <Card title="Review claim documents" actions={isAdmin && unchecked.length > 0 && (
+            <button className="btn btn-secondary btn-sm" disabled={!!checking} onClick={() => checkDocs(unchecked)}>
+              {checking ? 'Checking...' : `🔎 Check ${unchecked.length} document(s)`}
+            </button>
+          )}>
             {c.missingDocuments.length > 0 ? <Alert type="warning">Missing: {c.missingDocuments.map(humanize).join(', ')}</Alert>
               : <Alert type="success">All required documents have been uploaded.</Alert>}
             {c.documents.length === 0 ? <p className="small muted">No documents uploaded yet.</p> : (
               <table className="table">
-                <thead><tr><th>Type</th><th>File</th><th>Uploaded</th><th /></tr></thead>
+                <thead><tr><th>Type</th><th>File</th><th>Document check</th><th>Uploaded</th><th /></tr></thead>
                 <tbody>
                   {c.documents.map((d) => (
                     <tr key={d.documentId}>
                       <td>{humanize(d.documentType)}</td>
                       <td>{d.fileName}</td>
+                      <td>{checking === d.documentId ? <span className="tiny muted">Reading the document...</span> : <DocumentCheck d={d} />}</td>
                       <td>{dateTime(d.uploadedAt)}</td>
-                      <td><button className="btn btn-secondary btn-sm" onClick={() => run(() => documents.open(d.documentId, 'view'))}>View</button></td>
+                      <td className="nowrap">
+                        <button className="btn btn-secondary btn-sm" onClick={() => run(() => documents.open(d.documentId, 'view'))}>View</button>{' '}
+                        {isAdmin && <button className="btn btn-secondary btn-sm" disabled={!!checking} onClick={() => checkDocs([d.documentId])}>{d.validation ? 'Re-check' : 'Check'}</button>}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -154,7 +194,7 @@ export default function ClaimReview() {
         footer={<button className="btn btn-success" disabled={busy || !c.verified} onClick={() => act(() => claims.approve(c.id, amount, text), 'Claim approved')}>Approve</button>}>
         <Alert>{dialogError}</Alert>
         {!c.verified && <Alert type="warning">Verify the claim before approving it.</Alert>}
-        <Field label="Approved amount (₹)" hint={`Claimed ${money(c.claimedAmount)}, sum insured ${money(c.sumInsured)}${ai ? `, AI recommended ${money(ai.recommendedAmount)}` : ''}`}><input className="input" type="number" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
+        <Field label="Approved amount (₹)" hint={`Claimed ${money(c.claimedAmount)}, sum insured ${money(c.sumInsured)}${quote ? `, quotation ${money(quote.estimatedPayable)} (cover left ${money(quote.available)})` : ''}${ai ? `, AI recommended ${money(ai.recommendedAmount)}` : ''}`}><input className="input" type="number" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
         <Field label="Remarks (e.g. deductions)" className="mt-2"><textarea className="input" value={text} onChange={(e) => setText(e.target.value)} /></Field>
       </Modal>
       <Modal open={dialog === 'reject'} title="Reject claim" onClose={() => setDialog(null)}
@@ -242,6 +282,16 @@ function AiAssessmentCard({ claim: c, canAct, onApprove, onReject, onRequestDocs
         <div className="mt-2"><p className="bold small">Missing or unclear</p><ul className="small">{a.missingInformation.map((f) => <li key={f}>{f}</li>)}</ul></div>
       )}
       {a.customerReason && <p className="small mt-2"><b>Suggested wording for the customer:</b> {a.customerReason}</p>}
+
+      {a.validation && (
+        <details className="mt-2 small" open={!a.validation.passed}>
+          <summary className={a.validation.passed ? 'text-green' : 'text-red'}>
+            Response validation: {a.validation.passed ? 'passed' : 'issues found'} ({a.validation.issues.length} note{a.validation.issues.length === 1 ? '' : 's'})
+            {a.modelConfidence !== undefined && ` · model said ${Math.round(a.modelConfidence * 100)}%, calibrated to ${Math.round(a.confidence * 100)}%`}
+          </summary>
+          <ul className="mt-1">{a.validation.issues.map((i) => <li key={i.message} className={i.level === 'block' ? 'text-red' : 'muted'}>{i.level === 'block' ? '⛔' : 'ℹ️'} {i.message}</li>)}</ul>
+        </details>
+      )}
 
       <p className="bold small mt-2">Documents the AI read</p>
       <ul className="list-plain small">

@@ -1,7 +1,31 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { notifications } from '../data/api';
+import { notifications, session } from '../data/api';
+
+/**
+ * Session guard for the dashboards: activity keeps the session alive, a banner warns before the idle timeout,
+ * and the user is sent to the login page (with the reason) once the session has ended.
+ */
+function useSessionGuard() {
+  const { refresh } = useAuth();
+  const [left, setLeft] = useState(() => session.secondsLeft());
+
+  useEffect(() => {
+    const touch = () => session.touch();
+    const events = ['click', 'keydown', 'scroll', 'touchstart'];
+    events.forEach((e) => window.addEventListener(e, touch, { passive: true }));
+    const t = setInterval(() => {
+      const s = session.secondsLeft();
+      setLeft(s);
+      if (s === null || s <= 0) refresh(); // Protected then sends the user to the login page
+    }, 5000);
+    return () => { events.forEach((e) => window.removeEventListener(e, touch)); clearInterval(t); };
+  }, [refresh]);
+
+  const stay = () => { session.touch(); setLeft(session.secondsLeft()); };
+  return [left !== null && left <= session.settings.warnSeconds ? left : null, stay];
+}
 
 export function Logo() {
   return (
@@ -93,14 +117,17 @@ export function PublicLayout() {
 const CUSTOMER_NAV = [
   ['/dashboard', 'Overview', '🏠', true],
   ['/dashboard/assistant', 'AI Assistant', '🤖'],
+  ['/dashboard/quotes', 'Get a Quote', '💡'],
   ['/dashboard/buy', 'Buy Insurance', '🛒'],
   ['/dashboard/policies', 'My Policies', '🛡️'],
   ['/dashboard/payments', 'Premium Payments', '💳'],
   ['/dashboard/payment-history', 'Payment History', '🧾'],
   ['/dashboard/renew', 'Renew Policy', '🔄'],
+  ['/dashboard/claim-quote', 'Claim Quotation', '🧮'],
   ['/dashboard/claims/new', 'Submit a Claim', '📝'],
   ['/dashboard/claims', 'My Claims', '📋', true],
   ['/dashboard/documents', 'Policy Documents', '📄'],
+  ['/dashboard/kyc', 'KYC Verification', '🪪'],
   ['/dashboard/uploads', 'Upload Documents', '📤'],
   ['/dashboard/notifications', 'Notifications', '🔔'],
   ['/dashboard/profile', 'My Profile', '👤'],
@@ -113,9 +140,11 @@ const ADMIN_NAV = [
   ['/admin/policies', 'Policies', '🛡️'],
   ['/admin/claims', 'Claims', '📋'],
   ['/admin/settlements', 'Claim Settlement', '💰'],
+  ['/admin/entitlements', 'Claim Entitlements', '🧮'],
   ['/admin/payments', 'Payments', '💳'],
   ['/admin/reports', 'Reports & Analytics', '📈'],
   ['/admin/messages', 'Contact Messages', '✉️'],
+  ['/admin/access-log', 'Access Log', '🔐'],
   ['/admin/settings', 'Demo Data', '⚙️'],
 ];
 
@@ -126,6 +155,7 @@ export function DashboardLayout({ variant }) {
   const [open, setOpen] = useState(false);
   const [unread, setUnread] = useState(0);
   const nav = variant === 'admin' ? ADMIN_NAV : CUSTOMER_NAV;
+  const [expiringIn, staySignedIn] = useSessionGuard();
 
   useEffect(() => {
     setOpen(false);
@@ -169,6 +199,12 @@ export function DashboardLayout({ variant }) {
           <NavLink to="/" className="side-link"><span>🌐</span><span className="grow">Public website</span></NavLink>
         </aside>
         <main className="dash-main">
+          {expiringIn !== null && (
+            <div className="alert alert-warning row-between" role="alert">
+              <span>For your security you will be signed out in {expiringIn} seconds because of inactivity.</span>
+              <button className="btn btn-primary btn-sm" onClick={staySignedIn}>Stay signed in</button>
+            </div>
+          )}
           <Outlet />
         </main>
       </div>

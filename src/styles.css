@@ -332,3 +332,13 @@ textarea.input { min-height: 90px; resize: vertical; }
 .ai-input { display: flex; gap: 10px; padding: 14px; border-top: 1px solid var(--border); background: var(--white); }
 .ai-input textarea { flex: 1; resize: none; min-height: 42px; max-height: 140px; }
 @media (max-width: 700px) { .ai-chat { height: calc(100vh - 200px); } .ai-bubble { max-width: 92%; } }
+
+/* Claim quotation */
+.cover-meter { display: flex; height: 12px; border-radius: 999px; background: #dcfce7; overflow: hidden; }
+.cover-meter .paid { background: #2563eb; }
+.cover-meter .held { background: #f59e0b; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+.dot.paid { background: #2563eb; } .dot.held { background: #f59e0b; } .dot.free { background: #86efac; }
+.quote-table td { padding: 6px 8px; }
+.quote-big { font-size: 26px; font-weight: 700; color: var(--brand-dark); }
+.check-pass { color: #065f46; } .check-warn { color: #b45309; } .check-fail { color: #b91c1c; }

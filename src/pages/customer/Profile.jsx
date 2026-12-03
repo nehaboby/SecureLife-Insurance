@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { auth } from '../../data/api';
+import { Link } from 'react-router-dom';
+import { audit, auth } from '../../data/api';
 import { useAuth } from '../../context/AuthContext';
 import { Alert, Card, Details, Field, PageHeader, StatusBadge, useAction } from '../../components/ui';
-import { date } from '../../utils/format';
+import { date, dateTime, humanize } from '../../utils/format';
 
 export default function Profile() {
   const { user, refresh } = useAuth();
@@ -56,15 +57,44 @@ export default function Profile() {
             <Details items={[
               { label: 'Customer ID', value: user.customerCode },
               { label: 'Email', value: user.email },
-              { label: 'KYC status', value: <StatusBadge status={user.kycStatus} /> },
+              { label: 'KYC status', value: <><StatusBadge status={user.kycStatus || 'PENDING'} /> {user.kycStatus !== 'VERIFIED' && <Link to="/dashboard/kyc" className="small">Verify now</Link>}</> },
               { label: 'Member since', value: date(user.createdAt) },
             ]} />
+          </Card>
+          <Card title="Sign-in & security activity">
+            {(() => {
+              const rows = audit.mySecurityActivity();
+              if (!rows.length) return <p className="small muted">No activity yet.</p>;
+              return (
+                <ul className="list-plain small">
+                  {rows.slice(0, 8).map((r) => (
+                    <li key={r.id}>{r.outcome === 'DENIED' ? '⚠️' : '✅'} {humanize(r.action)} <span className="muted">- {r.detail}</span>
+                      <div className="tiny muted">{dateTime(r.at)}</div></li>
+                  ))}
+                </ul>
+              );
+            })()}
+            <p className="tiny muted mt-1">After 5 wrong passwords the account is locked for 15 minutes. You are signed out after 15 minutes without activity. If you see attempts you don't recognise, change your password.</p>
+          </Card>
+          <Card title="Who opened my records">
+            {(() => {
+              const rows = audit.myRecordAccess();
+              if (!rows.length) return <p className="small muted">No SecureLife staff have opened your records yet.</p>;
+              return (
+                <ul className="list-plain small">
+                  {rows.slice(0, 10).map((r) => (
+                    <li key={r.id}>{r.actorName} <span className="muted">({humanize(r.actorRole)})</span> {humanize(r.action).toLowerCase()} {humanize(r.recordType).toLowerCase()} {r.recordId}
+                      <div className="tiny muted">{dateTime(r.at)}</div></li>
+                  ))}
+                </ul>
+              );
+            })()}
           </Card>
           <Card title="Change password">
             <form onSubmit={change} className="stack">
               <Alert type={password.msg.type} onClose={password.clear}>{password.msg.text}</Alert>
               <Field label="Current password"><input className="input" type="password" required value={pwd.current} onChange={(e) => setPwd({ ...pwd, current: e.target.value })} /></Field>
-              <Field label="New password"><input className="input" type="password" required value={pwd.next} onChange={(e) => setPwd({ ...pwd, next: e.target.value })} /></Field>
+              <Field label="New password" hint="8+ chars, upper, lower, digit, symbol; not a common password, your name or email, or one of your last 3"><input className="input" type="password" required value={pwd.next} onChange={(e) => setPwd({ ...pwd, next: e.target.value })} /></Field>
               <div><button className="btn btn-secondary">Update password</button></div>
             </form>
           </Card>

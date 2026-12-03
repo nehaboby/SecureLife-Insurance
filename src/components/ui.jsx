@@ -55,7 +55,7 @@ export function Alert({ type = 'error', children, onClose }) {
 const TONES = {
   ACTIVE: 'green', SUCCESS: 'green', APPROVED: 'green', SETTLED: 'green', VERIFIED: 'green',
   PAYMENT_PENDING: 'amber', UNDER_REVIEW: 'amber', DOCUMENTS_REQUIRED: 'amber', PENDING: 'amber',
-  CANCELLED: 'red', REJECTED: 'red', FAILED: 'red', SUSPENDED: 'red', INACTIVE: 'red',
+  CANCELLED: 'red', REJECTED: 'red', FAILED: 'red', SUSPENDED: 'red', INACTIVE: 'red', LOCKED: 'red', DENIED: 'red',
   RENEWAL_PENDING: 'indigo', PROCESSING: 'indigo', DOCUMENTS_SUBMITTED: 'indigo',
   SUBMITTED: 'blue', APPLICATION_SUBMITTED: 'blue',
 };

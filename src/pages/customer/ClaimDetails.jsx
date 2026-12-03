@@ -3,6 +3,7 @@ import { claims, documents } from '../../data/api';
 import { Alert, Card, Details, PageHeader, StatusBadge, Timeline, useAction, useLoad } from '../../components/ui';
 import { ClaimProgress, ClaimUploader } from '../../components/ClaimParts';
 import { date, dateTime, humanize, money } from '../../utils/format';
+import { DocumentCheck, PolicyValidation } from '../../components/Validation';
 
 export default function ClaimDetails() {
   const { id } = useParams();
@@ -50,13 +51,32 @@ export default function ClaimDetails() {
             ]} />
             <p className="info-box small mt-2 pre">{c.description}</p>
           </Card>
+          {c.quotation && (
+            <Card title="Claim quotation (estimate at filing)">
+              <table className="table small quote-table">
+                <tbody>
+                  <tr><td>Amount claimed</td><td className="right">{money(c.claimedAmount)}</td></tr>
+                  {c.quotation.deductions.map((d) => <tr key={d.label}><td>{d.label}</td><td className="right text-red">{money(d.amount)}</td></tr>)}
+                  <tr className="bold"><td>Estimated payable</td><td className="right">{money(c.quotation.estimatedPayable)}</td></tr>
+                </tbody>
+              </table>
+              {c.quotation.warnings.map((w) => <div key={w} className="alert alert-warning small mt-1">{w}</div>)}
+              <p className="tiny muted mt-1">An estimate only: the final amount is decided from your documents.</p>
+            </Card>
+          )}
+          {c.policyValidation && (
+            <Card title="Policy checks at filing">
+              <PolicyValidation v={c.policyValidation} intro="Rules that need a person do not stop your claim." />
+            </Card>
+          )}
           <Card title="Documents">
             {c.missingDocuments.length > 0 && <Alert type="warning">Still needed: {c.missingDocuments.map(humanize).join(', ')}</Alert>}
             {c.documents.length > 0 && (
               <ul className="list-plain mb-2">
                 {c.documents.map((d) => (
                   <li key={d.documentId} className="row-between small">
-                    <span><b>{humanize(d.documentType)}</b> - {d.fileName} <span className="muted tiny">({dateTime(d.uploadedAt)})</span></span>
+                    <span><b>{humanize(d.documentType)}</b> - {d.fileName} <span className="muted tiny">({dateTime(d.uploadedAt)})</span>
+                      <div className="mt-1"><DocumentCheck d={d} /></div></span>
                     <button className="btn btn-secondary btn-sm" onClick={() => run(() => documents.open(d.documentId))}>Download</button>
                   </li>
                 ))}

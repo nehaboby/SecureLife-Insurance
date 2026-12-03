@@ -239,7 +239,9 @@ class Retriever:
         top = scores.max()
         return scores / top if top > 0 else scores
 
-    def search(self, query: str, query_vector: list[float], k: int, category: str | None = None) -> list[dict]:
+    def search(self, query: str, query_vector: list[float], k: int, category: str | None = None,
+               strict: bool = False) -> list[dict]:
+        """strict=True keeps only chunks of that category (e.g. only the KYC policy for the KYC pipeline)."""
         if not self.ready:
             return []
         v = np.array(query_vector, dtype=np.float32)
@@ -247,8 +249,9 @@ class Retriever:
         vector_scores = self.matrix @ v
         scores = 0.75 * vector_scores + 0.25 * self._keyword_scores(query)
         if category:
-            # Metadata filter: keep that category's products plus the general rules, claims guide and FAQ.
-            mask = np.array([c["meta"].get("category") in (None, category) for c in self.chunks])
+            # Metadata filter: keep that category's products plus (unless strict) the general rules, claims guide and FAQ.
+            allowed = (category,) if strict else (None, category)
+            mask = np.array([c["meta"].get("category") in allowed for c in self.chunks])
             scores = np.where(mask, scores, -1.0)
         order = np.argsort(-scores)[:k]
         return [

@@ -67,6 +67,8 @@ export default function AiAssistant() {
       const result = await streamChat({ question, history, customer, signal: controller.signal }, {
         onSources: (sources) => update((m) => ({ ...m, sources })),
         onDelta: (piece) => update((m) => ({ ...m, content: m.content + piece, pending: false })),
+        onReplace: (text) => update((m) => ({ ...m, content: text, pending: false })),
+        onGuardrail: (g) => update((m) => ({ ...m, guardrails: [...(m.guardrails || []), g.message] })),
       });
       update((m) => ({ ...m, pending: false, ms: result.ms, cached: result.cached }));
     } catch (e) {
@@ -111,6 +113,7 @@ export default function AiAssistant() {
               <div className={`ai-bubble ${m.error ? 'error' : ''}`}>
                 {m.pending && !m.content ? <span className="ai-typing"><i /><i /><i /></span>
                   : m.role === 'assistant' && !m.error ? <Formatted text={m.content} sources={m.sources} /> : <p>{m.content}</p>}
+                {m.guardrails?.map((g) => <p key={g} className="tiny muted mt-1">🛡️ {g}</p>)}
                 {m.role === 'assistant' && !m.pending && !m.error && m.sources?.length > 0 && (
                   <details className="ai-sources">
                     <summary>Sources ({m.sources.length}){m.ms !== undefined && <span className="muted"> · {m.cached ? 'cached' : `${(m.ms / 1000).toFixed(1)} s`}</span>}</summary>

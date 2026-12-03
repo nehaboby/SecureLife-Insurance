@@ -1,10 +1,12 @@
 import { useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { catalog, policies } from '../../data/api';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { catalog, policies, quotes } from '../../data/api';
 import { ageOn, today } from '../../data/dates';
 import { useAuth } from '../../context/AuthContext';
 import { Alert, Card, Field, PageHeader } from '../../components/ui';
 import { QuoteBreakdown, QuoteInputs, defaultQuoteInput, toQuoteRequest } from '../../components/Quote';
+import { PolicyValidation } from '../../components/Validation';
+import { date } from '../../utils/format';
 
 const RELATIONS = ['SELF', 'SPOUSE', 'CHILD', 'PARENT', 'EMPLOYEE', 'OTHER'];
 const NOMINEE_RELATIONS = ['SPOUSE', 'SON', 'DAUGHTER', 'FATHER', 'MOTHER', 'BROTHER', 'SISTER', 'OTHER'];
@@ -22,12 +24,19 @@ export default function ApplyPolicy() {
   const { productId } = useParams();
   const { user } = useAuth();
   const navigate = useNavigate();
+  const [params] = useSearchParams();
   const product = (() => { try { return catalog.product(productId); } catch { return null; } })();
-  const [input, setInput] = useState(() => (product ? defaultQuoteInput(product) : null));
+  const saved = (() => { try { return params.get('quote') ? quotes.get(params.get('quote')) : null; } catch { return null; } })();
+  const fromQuote = saved && saved.productId === product?.id && saved.status === 'OPEN' ? saved : null;
+  const [input, setInput] = useState(() => {
+    if (!product) return null;
+    return fromQuote ? { ...defaultQuoteInput(product), ...fromQuote.request, riders: fromQuote.request.riders || [] } : defaultQuoteInput(product);
+  });
   const [insured, setInsured] = useState({ insuredName: user.fullName, insuredDob: user.dateOfBirth || '', insuredGender: user.gender || 'MALE', insuredRelation: 'SELF' });
   const [risk, setRisk] = useState(() => (product ? initialRisk(product) : {}));
   const [nominees, setNominees] = useState(() => (product?.categoryCode === 'LIFE' ? [{ fullName: '', relationship: 'SPOUSE', dateOfBirth: '', sharePercent: 100 }] : []));
   const [quote, setQuote] = useState(null);
+  const [check, setCheck] = useState(null);
   const [error, setError] = useState('');
 
   if (!product) return <Alert>Insurance product not found</Alert>;
@@ -39,7 +48,13 @@ export default function ApplyPolicy() {
     try {
       setError('');
       if (age === null) throw new Error("Enter the insured person's date of birth first");
-      setQuote(catalog.quote(product.id, request()));
+      const q = request();
+      setQuote(catalog.quote(product.id, q));
+      setCheck(policies.precheck({
+        productId: product.id, sumInsured: q.sumInsured, termYears: q.termYears, paymentFrequency: q.paymentFrequency,
+        ...insured, smoker: q.smoker, members: q.members, riders: q.riders, vehicleAge: q.vehicleAge, tripDays: q.tripDays,
+        riskDetails: Object.fromEntries(Object.entries(risk).filter(([, v]) => v !== '' && v !== null)), beneficiaries: nominees,
+      }));
     } catch (e) {
       setQuote(null);
       setError(e.message);
@@ -54,7 +69,7 @@ export default function ApplyPolicy() {
         productId: product.id, sumInsured: q.sumInsured, termYears: q.termYears, paymentFrequency: q.paymentFrequency,
         ...insured, smoker: q.smoker, members: q.members, riders: q.riders, vehicleAge: q.vehicleAge, tripDays: q.tripDays,
         riskDetails: Object.fromEntries(Object.entries(risk).filter(([, v]) => v !== '' && v !== null)),
-        beneficiaries: nominees, saveAsDraft,
+        beneficiaries: nominees, saveAsDraft, quoteId: fromQuote?.id,
       });
       navigate(policy.status === 'PAYMENT_PENDING' ? `/dashboard/payments?policyId=${policy.id}` : `/dashboard/policies/${policy.id}`);
     } catch (e) {
@@ -70,6 +85,10 @@ export default function ApplyPolicy() {
     <>
       <PageHeader title={`Apply for ${product.name}`} subtitle={product.tagline} />
       <Alert onClose={() => setError('')}>{error}</Alert>
+      {fromQuote && (
+        <Alert type="info">Applying with quote <b>{fromQuote.quoteNumber}</b>: its premium is held until {date(fromQuote.validUntil)} as long as the
+          cover details and the insured person's age stay the same.</Alert>
+      )}
       <div className="layout-main">
         <div className="stack">
           <Card title="1. Person to be insured">
@@ -164,6 +183,11 @@ export default function ApplyPolicy() {
         </div>
 
         <div className="stack" style={{ position: 'sticky', top: 84 }}>
+          {check && (
+            <Card title="Policy validation">
+              <PolicyValidation v={check} intro="Checked when you calculate" />
+            </Card>
+          )}
           {quote ? <QuoteBreakdown quote={quote} /> : (
             <div className="card card-pad small muted">Fill in the details and click <b>Calculate premium</b> to see your price.</div>
           )}
@@ -172,7 +196,7 @@ export default function ApplyPolicy() {
               By submitting you confirm the information is true and complete. The premium is recalculated at submission.
               High-value or high-risk applications are referred to an underwriter before payment.
             </p>
-            <button className="btn btn-primary btn-block" disabled={!quote} onClick={() => submit(false)}>Submit application & pay</button>
+            <button className="btn btn-primary btn-block" disabled={!quote || check?.result === 'FAIL'} onClick={() => submit(false)}>Submit application & pay</button>
             <button className="btn btn-secondary btn-block" onClick={() => submit(true)}>Save as draft</button>
           </div>
         </div>

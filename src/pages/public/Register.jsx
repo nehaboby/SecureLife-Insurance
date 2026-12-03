@@ -47,7 +47,7 @@ export default function Register() {
               <option value="MALE">Male</option><option value="FEMALE">Female</option><option value="OTHER">Other</option>
             </select>
           </Field>
-          <Field label="Password" hint="8+ chars with upper, lower, digit and symbol"><input className="input" type="password" required value={form.password} onChange={set('password')} /></Field>
+          <Field label="Password" hint="8+ chars with upper, lower, digit and symbol; not a common password or your name/email"><input className="input" type="password" required autoComplete="new-password" value={form.password} onChange={set('password')} /></Field>
           <Field label="Confirm password"><input className="input" type="password" required value={form.confirm} onChange={set('confirm')} /></Field>
         </div>
         <button className="btn btn-primary btn-block" disabled={busy}>{busy ? 'Creating account...' : 'Register'}</button>

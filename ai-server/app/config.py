@@ -35,6 +35,10 @@ AZURE_STORAGE_CONNECTION_STRING = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "
 BLOB_UPLOADS_CONTAINER = os.getenv("BLOB_UPLOADS_CONTAINER", "claim-documents").strip()
 BLOB_KNOWLEDGE_CONTAINER = os.getenv("BLOB_KNOWLEDGE_CONTAINER", "policy-knowledge").strip()
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "10"))
+# Largest request body accepted (claim assessments carry their documents, so this is above MAX_UPLOAD_MB).
+MAX_REQUEST_MB = int(os.getenv("MAX_REQUEST_MB", "40"))
+# Optional: required in the X-Admin-Token header for /api/reload. Without it, /api/reload works only from this machine.
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 KNOWLEDGE_DIR = BASE_DIR / "knowledge"
 INDEX_FILE = BASE_DIR / "index" / "index.json"
 

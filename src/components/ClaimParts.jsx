@@ -36,6 +36,7 @@ export function ClaimUploader({ claim, onUploaded }) {
   const [file, setFile] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
   const store = useStorageStatus();
 
   const upload = async (e) => {
@@ -51,10 +52,14 @@ export function ClaimUploader({ claim, onUploaded }) {
       const nextMissing = updated.missingDocuments[0];
       if (nextMissing) setDocType(nextMissing);
       onUploaded(updated);
+      // Document validation: read the document and compare it with the claim (a few seconds; never refuses it).
+      setChecking(true);
+      onUploaded(await claims.validateDocument(claim.id, doc.id));
     } catch (err) {
       setError(err.message);
     } finally {
       setBusy(false);
+      setChecking(false);
     }
   };
 
@@ -71,7 +76,7 @@ export function ClaimUploader({ claim, onUploaded }) {
           <input className="input" type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={(e) => setFile(e.target.files?.[0] || null)} />
         </Field>
       </div>
-      <div><button className="btn btn-primary" disabled={busy || !file}>{busy ? 'Uploading...' : '📤 Upload document'}</button></div>
+      <div><button className="btn btn-primary" disabled={busy || !file}>{checking ? '🔎 Checking the document...' : busy ? 'Uploading...' : '📤 Upload document'}</button></div>
     </form>
   );
 }

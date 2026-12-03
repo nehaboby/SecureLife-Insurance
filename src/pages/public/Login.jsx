@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { Alert, Field } from '../../components/ui';
+import { session } from '../../data/api';
 
 const DEMO = [
   ['Customer', 'customer@insurance.com', 'Customer@123'],
@@ -15,6 +16,7 @@ export default function Login() {
   const location = useLocation();
   const [form, setForm] = useState({ email: '', password: '' });
   const [error, setError] = useState('');
+  const [notice] = useState(() => session.takeSignedOutReason());
   const [busy, setBusy] = useState(false);
 
   const submit = async (e) => {
@@ -40,6 +42,7 @@ export default function Login() {
           <h1 style={{ fontSize: 24 }}>Welcome back</h1>
           <p className="muted small">Log in to manage your policies and claims.</p>
         </div>
+        {!error && <Alert type="info">{notice}</Alert>}
         <Alert>{error}</Alert>
         <Field label="Email"><input className="input" type="email" required autoComplete="username" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
         <Field label="Password"><input className="input" type="password" required autoComplete="current-password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} /></Field>

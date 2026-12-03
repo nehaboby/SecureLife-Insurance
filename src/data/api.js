@@ -4,7 +4,11 @@
 
 import { AppError, clearAll, newId, nextSequence, read, table, write } from './storage';
 import { blobLink, deleteBlob, storageStatus, uploadToBlob } from './fileStore';
-import { assessClaimWithAi } from './aiClient';
+import { assessClaimWithAi, validateDocumentWithAi, verifyKycWithAi } from './aiClient';
+import { summarise, validateApplication as runApplicationRules, validateClaim } from './policyValidation';
+import { claimQuote, coverBalance } from './claimQuote';
+import { KYC_DOCUMENTS, maskNumber, validateKycNumber } from './kycRules';
+import { SECURITY, fileSha256, hashPassword, passwordProblem, safeFileName, sniffFileType, verifyPassword } from './security';
 import { addDays, addMonths, addYears, ageOn, diffDays, lastMonths, monthKey, today } from './dates';
 import { calculatePremium, round2 } from './premium';
 import { CLAIM_TRANSITIONS, OPEN_CLAIM_STATUSES, POLICY_TRANSITIONS, claimType, claimTypesFor } from './claimTypes';
@@ -19,10 +23,11 @@ const T = {
   documents: table('documents'),
   notifications: table('notifications'),
   contacts: table('contactMessages'),
+  accessLog: table('accessLog'),
+  quotes: table('quotes'),
 };
 
 const now = () => new Date().toISOString();
-const SESSION_HOURS = 24;
 const RENEWAL_WINDOW_DAYS = 60;
 const GRACE_DAYS = 30;
 const REMINDER_DAYS = 30;
@@ -38,29 +43,81 @@ const EMAIL_RULE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // Session & security helpers
 // =====================================================================================
 
-async function hashPassword(email, password) {
-  const text = `securelife:${email.trim().toLowerCase()}:${password}`;
-  if (crypto?.subtle) {
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  let h = 0; // fallback for very old browsers
-  for (let i = 0; i < text.length; i += 1) h = (Math.imul(31, h) + text.charCodeAt(i)) | 0;
-  return `x${h}`;
-}
-
 const publicUser = (u) => {
   if (!u) return null;
-  const { passwordHash, ...rest } = u;
+  const { passwordHash, passwordHistory, sessionVersion, failedLogins, kyc, ...rest } = u;
+  if (kyc) {
+    const { numberHash, ...safe } = kyc; // the hash is only used to spot the same ID on two accounts
+    rest.kyc = safe;
+  }
+  rest.locked = !!(u.lockedUntil && Date.parse(u.lockedUntil) > Date.now());
   return rest;
 };
 
-export function currentUser() {
-  const s = read('session', null);
-  if (!s || s.expiresAt < Date.now()) return null;
-  const u = T.users.find(s.userId);
-  return u && u.active ? publicUser(u) : null;
+/** Password must meet the character rule and must not be common or contain the user's email or name. */
+function checkPasswordPolicy(password, who) {
+  if (!PASSWORD_RULE.test(password || '')) throw new AppError(PASSWORD_MSG);
+  const problem = passwordProblem(password, who);
+  if (problem) throw new AppError(problem);
 }
+
+/**
+ * Session rules: signed out after SECURITY.idleMinutes without activity or SECURITY.absoluteHours in total,
+ * when the account is deactivated, and on every other device/tab once the password changes (sessionVersion).
+ */
+function sessionState() {
+  const s = read('session', null);
+  if (!s) return { user: null, reason: null };
+  const u = T.users.find(s.userId);
+  const t = Date.now();
+  let reason = null;
+  if (!u || !s.lastActiveAt) reason = 'NO_ACCOUNT'; // sessions from before these rules: log in again
+  else if (!u.active) reason = 'DEACTIVATED';
+  else if ((u.sessionVersion || 0) !== (s.version || 0)) reason = 'PASSWORD_CHANGED';
+  else if (t > s.expiresAt) reason = 'ABSOLUTE_TIMEOUT';
+  else if (t > s.lastActiveAt + SECURITY.idleMinutes * 60000) reason = 'IDLE_TIMEOUT';
+  if (!reason) return { user: u, session: s };
+  write('session', null);
+  write('signedOutReason', reason);
+  if (u) logAccess(publicUser(u), 'SESSION_ENDED', 'ACCOUNT', u.id, u.id, 'ALLOWED', SIGNED_OUT_TEXT[reason]);
+  return { user: null, reason };
+}
+
+const SIGNED_OUT_TEXT = {
+  IDLE_TIMEOUT: `You were signed out after ${SECURITY.idleMinutes} minutes without activity.`,
+  ABSOLUTE_TIMEOUT: `You were signed out because your session reached ${SECURITY.absoluteHours} hours.`,
+  PASSWORD_CHANGED: 'You were signed out because the password was changed.',
+  DEACTIVATED: 'Your account has been deactivated.',
+  NO_ACCOUNT: 'Your session is no longer valid.',
+};
+
+export function currentUser() {
+  const { user } = sessionState();
+  return user ? publicUser(user) : null;
+}
+
+export const session = {
+  /** Called on user activity (clicks, keys); keeps the idle timer from running out. Throttled to once per 20 s. */
+  touch() {
+    const s = read('session', null);
+    if (!s || !sessionState().user || Date.now() - s.lastActiveAt < 20000) return;
+    write('session', { ...s, lastActiveAt: Date.now() });
+  },
+  /** Seconds left before the idle or absolute timeout, whichever comes first (null when signed out). */
+  secondsLeft() {
+    const { session: s } = sessionState();
+    if (!s) return null;
+    const end = Math.min(s.expiresAt, s.lastActiveAt + SECURITY.idleMinutes * 60000);
+    return Math.max(0, Math.round((end - Date.now()) / 1000));
+  },
+  /** Why the last session ended (read once, for the login page). */
+  takeSignedOutReason() {
+    const r = read('signedOutReason', null);
+    write('signedOutReason', null);
+    return r ? SIGNED_OUT_TEXT[r] || null : null;
+  },
+  settings: SECURITY,
+};
 
 function requireUser(roles) {
   const u = currentUser();
@@ -71,15 +128,79 @@ function requireUser(roles) {
 
 const isStaff = (u) => u.role === 'ADMIN' || u.role === 'AGENT';
 
-function requireOwnerOrStaff(ownerId) {
+// =====================================================================================
+// Record access: who may open what, and a log of every staff view and every refused attempt
+// =====================================================================================
+
+/**
+ *   CUSTOMER  only their own policies, claims, documents and KYC
+ *   AGENT     reads policies and claims; customer email/phone masked; no KYC documents or ID numbers
+ *   ADMIN     everything; every view of a customer's record is logged and visible to that customer
+ */
+const ACCESS_LOG_MAX = 3000;
+const recentViews = new Map();
+
+function logAccess(u, action, recordType, recordId, ownerId, outcome = 'ALLOWED', detail = '') {
+  const key = `${u?.id}|${action}|${recordType}|${recordId}|${outcome}`;
+  const t = Date.now();
+  if (action === 'VIEW' && outcome === 'ALLOWED' && t - (recentViews.get(key) || 0) < 60000) return; // one entry per minute per record
+  recentViews.set(key, t);
+  const rows = T.accessLog.all();
+  rows.push({
+    id: newId(), at: now(), actorId: u?.id ?? null, actorName: u?.fullName || 'Anonymous', actorRole: u?.role || 'ANONYMOUS',
+    action, recordType, recordId: recordId == null ? null : String(recordId), ownerId: ownerId ?? null, outcome, detail,
+  });
+  T.accessLog.replaceAll(rows.slice(-ACCESS_LOG_MAX));
+}
+
+function requireOwnerOrStaff(ownerId, recordType = 'RECORD', recordId = null, action = 'VIEW') {
   const u = requireUser();
-  if (!isStaff(u) && u.id !== ownerId) throw new AppError('You do not have access to this record');
+  if (!isStaff(u) && u.id !== ownerId) {
+    logAccess(u, action, recordType, recordId, ownerId, 'DENIED', 'Not the owner of this record');
+    throw new AppError('You do not have access to this record');
+  }
+  if (isStaff(u) && u.id !== ownerId) logAccess(u, action, recordType, recordId, ownerId);
   return u;
 }
 
+const maskEmail = (e) => (e ? e.replace(/^(.)[^@]*(@.*)$/, '$1•••$2') : e);
+const maskPhone = (p) => (p ? `••••••${String(p).slice(-4)}` : p);
+
+export const audit = {
+  /** Admin: the whole access log, newest first. */
+  log({ search = '', outcome = '' } = {}) {
+    requireUser(['ADMIN']);
+    const s = search.trim().toLowerCase();
+    return T.accessLog.where((r) => (!outcome || r.outcome === outcome)
+      && (!s || [r.actorName, r.recordType, r.recordId, r.action, r.detail, r.ownerId && users.name(r.ownerId)]
+        .some((v) => v && String(v).toLowerCase().includes(s))))
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .map((r) => ({ ...r, ownerName: r.ownerId ? users.name(r.ownerId) : '-' }));
+  },
+  /** Customer: who at SecureLife opened my records. */
+  myRecordAccess() {
+    const u = requireUser();
+    return T.accessLog.where((r) => r.ownerId === u.id && r.actorId !== u.id && r.outcome === 'ALLOWED' && r.recordType !== 'ACCOUNT')
+      .sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50)
+      .map(({ actorId, ...r }) => r);
+  },
+};
+
 function startSession(user) {
-  write('session', { userId: user.id, expiresAt: Date.now() + SESSION_HOURS * 3600 * 1000 });
+  const t = Date.now();
+  write('session', {
+    id: newId(), userId: user.id, version: user.sessionVersion || 0, createdAt: t, lastActiveAt: t,
+    expiresAt: t + SECURITY.absoluteHours * 3600 * 1000,
+  });
+  write('signedOutReason', null);
 }
+
+/** Customer: their own sign-ins, failed attempts, lockouts and password changes. */
+audit.mySecurityActivity = () => {
+  const u = requireUser();
+  return T.accessLog.where((r) => r.recordType === 'ACCOUNT' && r.ownerId === u.id)
+    .sort((a, b) => b.at.localeCompare(a.at)).slice(0, 20).map(({ actorId, ...r }) => r);
+};
 
 // =====================================================================================
 // Notifications (replaces the Notification Service)
@@ -140,14 +261,15 @@ export const auth = {
     if (!form.fullName || form.fullName.trim().length < 2) throw new AppError('Please enter your full name');
     if (!EMAIL_RULE.test(email)) throw new AppError('Please enter a valid email address');
     if (!PHONE_RULE.test(form.phone || '')) throw new AppError('Phone must be a valid 10-digit Indian mobile number');
-    if (!PASSWORD_RULE.test(form.password || '')) throw new AppError(PASSWORD_MSG);
+    checkPasswordPolicy(form.password, { email, fullName: form.fullName });
     if (!form.dateOfBirth) throw new AppError('Date of birth is required');
     if (ageOn(form.dateOfBirth) < 18) throw new AppError('You must be at least 18 years old to register');
     if (T.users.where((u) => u.email === email).length) throw new AppError('An account with this email already exists');
     const user = T.users.insert({
       id: nextSequence('user'),
       email,
-      passwordHash: await hashPassword(email, form.password),
+      passwordHash: await hashPassword(form.password),
+      sessionVersion: 0,
       fullName: form.fullName.trim(),
       phone: form.phone,
       role: 'CUSTOMER',
@@ -164,19 +286,55 @@ export const auth = {
     return publicUser(user);
   },
 
+  /**
+   * Lockout: after SECURITY.maxFailedLogins wrong passwords in a row the account is locked for SECURITY.lockMinutes
+   * (the customer is notified). Unknown emails get the same message and take about as long, so the login form does
+   * not reveal which emails have accounts.
+   */
   async login(email, password) {
     const e = (email || '').trim().toLowerCase();
     const user = T.users.where((u) => u.email === e)[0];
-    if (!user || user.passwordHash !== (await hashPassword(e, password || ''))) {
-      throw new AppError('Invalid email or password');
+    const invalid = 'Invalid email or password';
+    if (!user) {
+      await hashPassword(password || '', '00'.repeat(16)); // same work as a real check
+      logAccess(null, 'LOGIN_FAILED', 'ACCOUNT', null, null, 'DENIED', `Unknown email ${e.replace(/^(.)[^@]*(@.*)$/, '$1•••$2')}`);
+      throw new AppError(invalid);
+    }
+    const lockedFor = user.lockedUntil ? Date.parse(user.lockedUntil) - Date.now() : 0;
+    if (lockedFor > 0) {
+      logAccess(null, 'LOGIN_FAILED', 'ACCOUNT', user.id, user.id, 'DENIED', 'Attempt while the account is locked');
+      throw new AppError(`Too many failed attempts. The account is locked for another ${Math.ceil(lockedFor / 60000)} minute(s).`);
+    }
+    const { ok, upgrade } = await verifyPassword(user.passwordHash, password || '', e);
+    if (!ok) {
+      const failed = (lockedFor < 0 ? 0 : user.failedLogins || 0) + 1; // a lock that has run out starts a fresh count
+      const lock = failed >= SECURITY.maxFailedLogins;
+      T.users.update(user.id, lock
+        ? { failedLogins: 0, lockedUntil: new Date(Date.now() + SECURITY.lockMinutes * 60000).toISOString() }
+        : { failedLogins: failed, lockedUntil: null });
+      logAccess(null, lock ? 'ACCOUNT_LOCKED' : 'LOGIN_FAILED', 'ACCOUNT', user.id, user.id, 'DENIED',
+        lock ? `Locked for ${SECURITY.lockMinutes} minutes after ${failed} failed attempts` : `Wrong password (attempt ${failed} of ${SECURITY.maxFailedLogins})`);
+      if (lock) {
+        notify(user.id, 'ACCOUNT', 'Your account was locked',
+          `We locked your account for ${SECURITY.lockMinutes} minutes after ${failed} failed login attempts. If this was not you, change your password after logging in, or contact support.`);
+        throw new AppError(`Too many failed attempts. The account is locked for ${SECURITY.lockMinutes} minutes.`);
+      }
+      const left = SECURITY.maxFailedLogins - failed;
+      throw new AppError(left <= 2 ? `${invalid}. ${left} attempt(s) left before the account is locked.` : invalid);
     }
     if (!user.active) throw new AppError('Your account is deactivated. Please contact support.');
-    T.users.update(user.id, { lastLoginAt: now() });
-    startSession(user);
-    return publicUser(user);
+    const updated = T.users.update(user.id, {
+      lastLoginAt: now(), failedLogins: 0, lockedUntil: null,
+      ...(upgrade ? { passwordHash: await hashPassword(password) } : {}), // old SHA-256 hashes become PBKDF2
+    });
+    startSession(updated);
+    logAccess(publicUser(updated), 'LOGIN', 'ACCOUNT', user.id, user.id, 'ALLOWED', 'Signed in');
+    return publicUser(updated);
   },
 
   logout() {
+    const u = currentUser();
+    if (u) logAccess(u, 'LOGOUT', 'ACCOUNT', u.id, u.id, 'ALLOWED', 'Signed out');
     write('session', null);
   },
 
@@ -193,31 +351,57 @@ export const auth = {
   async changePassword(currentPassword, newPassword) {
     const u = requireUser();
     const full = T.users.find(u.id);
-    if (full.passwordHash !== (await hashPassword(full.email, currentPassword))) {
+    if (!(await verifyPassword(full.passwordHash, currentPassword || '', full.email)).ok) {
+      logAccess(u, 'PASSWORD_CHANGE', 'ACCOUNT', u.id, u.id, 'DENIED', 'Current password was wrong');
       throw new AppError('Current password is incorrect');
     }
-    if (!PASSWORD_RULE.test(newPassword || '')) throw new AppError(PASSWORD_MSG);
-    T.users.update(u.id, { passwordHash: await hashPassword(full.email, newPassword) });
+    checkPasswordPolicy(newPassword, full);
+    const previous = [full.passwordHash, ...(full.passwordHistory || [])].slice(0, SECURITY.passwordHistory);
+    for (const old of previous) {
+      if ((await verifyPassword(old, newPassword, full.email)).ok) {
+        throw new AppError(`Please choose a password you have not used for your last ${SECURITY.passwordHistory} passwords.`);
+      }
+    }
+    // A new session version signs the account out everywhere else; this tab gets a fresh session.
+    const updated = T.users.update(u.id, {
+      passwordHash: await hashPassword(newPassword), passwordHistory: previous,
+      sessionVersion: (full.sessionVersion || 0) + 1, passwordChangedAt: now(),
+    });
+    startSession(updated);
+    logAccess(u, 'PASSWORD_CHANGE', 'ACCOUNT', u.id, u.id, 'ALLOWED', 'Password changed; other sessions signed out');
+    notify(u.id, 'ACCOUNT', 'Your password was changed',
+      'Your SecureLife password was just changed and other sessions were signed out. If this was not you, contact support immediately.');
   },
 };
 
 export const users = {
   list({ role = 'CUSTOMER', search = '' } = {}) {
-    requireUser(['ADMIN', 'AGENT']);
+    const me = requireUser(['ADMIN', 'AGENT']);
     const s = search.trim().toLowerCase();
     return T.users
       .where((u) => (!role || u.role === role) && (!s || u.fullName.toLowerCase().includes(s) || u.email.includes(s)))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map(publicUser);
+      .map(publicUser)
+      .map((u) => (me.role === 'AGENT' && u.role === 'CUSTOMER'
+        ? { ...u, email: maskEmail(u.email), phone: maskPhone(u.phone), kyc: u.kyc ? { status: u.kyc.status } : null, masked: true }
+        : u));
   },
   setActive(id, active) {
     const me = requireUser(['ADMIN']);
     if (me.id === id && !active) throw new AppError('You cannot deactivate your own account');
-    return publicUser(T.users.update(id, { active }));
+    const target = T.users.find(id);
+    logAccess(me, active ? 'ACTIVATE' : 'DEACTIVATE', 'ACCOUNT', id, id, 'ALLOWED', active ? 'Account activated' : 'Account deactivated; sessions ended');
+    return publicUser(T.users.update(id, { active, ...(active ? {} : { sessionVersion: (target?.sessionVersion || 0) + 1 }) }));
   },
-  setKyc(id, kycStatus) {
-    requireUser(['ADMIN']);
-    return publicUser(T.users.update(id, { kycStatus }));
+  /** Admin: lifts a lockout after the customer has been verified, e.g. by phone. */
+  unlock(id) {
+    const me = requireUser(['ADMIN']);
+    logAccess(me, 'UNLOCK', 'ACCOUNT', id, id, 'ALLOWED', 'Lockout removed by an administrator');
+    notify(id, 'ACCOUNT', 'Your account was unlocked', 'A SecureLife administrator unlocked your account. You can log in again.');
+    return publicUser(T.users.update(id, { lockedUntil: null, failedLogins: 0 }));
+  },
+  setKyc(id, kycStatus, remarks = '') {
+    return kyc.review(id, kycStatus === 'VERIFIED' ? 'VERIFY' : 'REJECT', remarks || 'Checked by KYC officer');
   },
   async createStaff(form) {
     requireUser(['ADMIN']);
@@ -225,10 +409,10 @@ export const users = {
     if (!form.fullName?.trim()) throw new AppError('Name is required');
     if (!EMAIL_RULE.test(email)) throw new AppError('Please enter a valid email address');
     if (!PHONE_RULE.test(form.phone || '')) throw new AppError('Phone must be a valid 10-digit Indian mobile number');
-    if (!PASSWORD_RULE.test(form.password || '')) throw new AppError(PASSWORD_MSG);
+    checkPasswordPolicy(form.password, { email, fullName: form.fullName });
     if (T.users.where((u) => u.email === email).length) throw new AppError('An account with this email already exists');
     const user = T.users.insert({
-      id: nextSequence('user'), email, passwordHash: await hashPassword(email, form.password), fullName: form.fullName.trim(),
+      id: nextSequence('user'), email, passwordHash: await hashPassword(form.password), fullName: form.fullName.trim(),
       phone: form.phone, role: form.role === 'ADMIN' ? 'ADMIN' : 'AGENT', active: true, createdAt: now(),
     });
     return publicUser(user);
@@ -391,7 +575,116 @@ function validateApplication(category, form, risk) {
   }
 }
 
+function applicationValidation(product, form, risk, u, referral, selfId = null) {
+  const customer = T.users.find(u.id);
+  const mine = T.policies.where((x) => x.customerId === u.id && x.id !== selfId);
+  const all = T.policies.where((x) => x.id !== selfId);
+  return runApplicationRules({ product, form, risk, customer, mine, all, referral });
+}
+
+const QUOTE_VALID_DAYS = 30;
+
+/** Normalised cover details: a saved quote's price applies only if these are unchanged. */
+function quoteKey(product, r) {
+  const cat = product.categoryCode;
+  return JSON.stringify([
+    Number(r.sumInsured), cat === 'TRAVEL' ? 1 : Number(r.termYears),
+    ['LIFE', 'HEALTH', 'TRAVEL'].includes(cat) ? Number(r.age) : null,
+    ['LIFE', 'HEALTH'].includes(cat) && !!r.smoker, Number(r.members || 1),
+    cat === 'VEHICLE' ? Number(r.vehicleAge || 0) : null, cat === 'TRAVEL' ? Number(r.tripDays) : null,
+    cat === 'TRAVEL' ? 'SINGLE' : r.paymentFrequency || 'ANNUAL', cat === 'LIFE' ? [...(r.riders || [])].sort() : [],
+  ]);
+}
+
+/** A saved quote holds its price for QUOTE_VALID_DAYS. Returns null when the cover details were changed. */
+function lockedQuote(quoteId, u, product, request) {
+  const q = T.quotes.find(quoteId);
+  if (!q || q.customerId !== u.id || q.productId !== product.id) throw new AppError('Quote not found');
+  if (q.policyId) throw new AppError(`Quote ${q.quoteNumber} has already been used for an application`);
+  if (q.validUntil < today()) throw new AppError(`Quote ${q.quoteNumber} expired on ${q.validUntil}. Please get a new quote.`);
+  return quoteKey(product, q.request) === quoteKey(product, request) ? q : null;
+}
+
+const quoteStatus = (q) => (q.policyId ? 'CONVERTED' : q.validUntil < today() ? 'EXPIRED' : 'OPEN');
+
+export const quotes = {
+  validDays: QUOTE_VALID_DAYS,
+  /** Prices one plan for the given cover and saves it as a quote (price held for 30 days). */
+  create(productId, request) {
+    const u = requireUser(['CUSTOMER']);
+    const product = catalog.product(productId);
+    const premium = calculatePremium(product, request);
+    const customer = T.users.find(u.id);
+    const referral = underwritingReferral({
+      categoryCode: product.categoryCode, productCode: product.code, sumInsured: premium.sumInsured,
+      insured: { dob: addYears(today(), -(Number(request.age) || 30)), smoker: !!request.smoker }, riskDetails: { vehicleAge: request.vehicleAge },
+    });
+    const eligibility = summarise([
+      customer.kycStatus === 'VERIFIED' || premium.sumInsured <= 1000000
+        ? { code: 'KYC', label: 'KYC', result: 'PASS', detail: customer.kycStatus === 'VERIFIED' ? 'Identity verified' : 'KYC can be completed later for this amount' }
+        : { code: 'KYC', label: 'KYC', result: 'WARN', detail: 'Cover above Rs 10 lakh needs verified KYC before it is issued' },
+      referral
+        ? { code: 'UNDERWRITING', label: 'Underwriting', result: 'WARN', detail: `An underwriter reviews this cover before you pay (${referral})` }
+        : { code: 'UNDERWRITING', label: 'Underwriting', result: 'PASS', detail: 'Within automatic approval limits' },
+    ]);
+    const q = T.quotes.insert({
+      id: newId(),
+      quoteNumber: `QTE-${new Date().getFullYear()}-${nextSequence('quote', 700001)}`,
+      customerId: u.id, productId: product.id, productName: product.name, productCode: product.code, categoryCode: product.categoryCode,
+      request, premium, eligibility, createdAt: now(), validUntil: addDays(today(), QUOTE_VALID_DAYS), policyId: null,
+    });
+    return { ...q, status: 'OPEN' };
+  },
+  /** Prices every plan in a category for the same cover, cheapest first (nothing is saved). */
+  compare(category, request) {
+    requireUser(['CUSTOMER']);
+    return catalog.products({ category }).map((p) => {
+      try {
+        const termYears = Math.min(Math.max(Number(request.termYears) || p.minTermYears, p.minTermYears), p.maxTermYears);
+        return { product: p, request: { ...request, termYears }, premium: calculatePremium(p, { ...request, termYears }) };
+      } catch (e) {
+        return { product: p, error: e.message };
+      }
+    }).sort((a, b) => (a.error ? 1 : 0) - (b.error ? 1 : 0) || (a.premium?.totalAnnualPremium || 0) - (b.premium?.totalAnnualPremium || 0));
+  },
+  my() {
+    const u = requireUser(['CUSTOMER']);
+    return T.quotes.where((q) => q.customerId === u.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((q) => ({ ...q, status: quoteStatus(q) }));
+  },
+  get(id) {
+    const q = T.quotes.find(id);
+    if (!q) throw new AppError('Quote not found');
+    requireOwnerOrStaff(q.customerId, 'QUOTE', q.quoteNumber);
+    return { ...q, status: quoteStatus(q) };
+  },
+  remove(id) {
+    const u = requireUser(['CUSTOMER']);
+    const q = T.quotes.find(id);
+    if (q && q.customerId === u.id && !q.policyId) T.quotes.delete(id);
+  },
+};
+
 export const policies = {
+  /** Live policy validation for the application form (nothing is saved). Form errors come back as one FAIL. */
+  precheck(form) {
+    const u = requireUser(['CUSTOMER']);
+    try {
+      const product = catalog.product(form.productId);
+      const risk = { ...(form.riskDetails || {}) };
+      if (product.categoryCode === 'VEHICLE') risk.vehicleAge = Number(form.vehicleAge || 0);
+      validateApplication(product.categoryCode, form, risk);
+      const age = ageOn(form.insuredDob || today());
+      const quote = calculatePremium(product, { ...form, age, riders: form.riders || [] });
+      const referral = underwritingReferral({ categoryCode: product.categoryCode, productCode: product.code, sumInsured: quote.sumInsured,
+        insured: { dob: form.insuredDob, smoker: !!form.smoker }, riskDetails: risk });
+      return applicationValidation(product, { ...form, sumInsured: quote.sumInsured }, risk, u, referral);
+    } catch (e) {
+      if (!(e instanceof AppError)) throw e;
+      return summarise([{ code: 'FORM', label: 'Application form', result: 'FAIL', detail: e.message }]);
+    }
+  },
+
   /** Purchase steps 5-7: application form, nominees, server-side pricing, auto underwriting. */
   apply(form) {
     const u = requireUser(['CUSTOMER']);
@@ -400,10 +693,18 @@ export const policies = {
     const risk = { ...(form.riskDetails || {}) };
     if (product.categoryCode === 'VEHICLE') risk.vehicleAge = Number(form.vehicleAge || 0);
     validateApplication(product.categoryCode, form, risk);
-    const quote = calculatePremium(product, {
+    const request = {
       sumInsured: form.sumInsured, termYears: form.termYears, age, smoker: form.smoker, members: form.members,
       vehicleAge: form.vehicleAge, tripDays: form.tripDays, paymentFrequency: form.paymentFrequency, riders: form.riders || [],
-    });
+    };
+    let quote = calculatePremium(product, request);
+    const saved = form.quoteId ? lockedQuote(form.quoteId, u, product, request) : null;
+    if (saved) quote = saved.premium; // price held from the saved quote
+    // Policy validation before anything is stored: a FAIL refuses the application.
+    const draft = { categoryCode: product.categoryCode, productCode: product.code, sumInsured: quote.sumInsured,
+      insured: { dob: form.insuredDob, smoker: !!form.smoker }, riskDetails: risk };
+    const validation = applicationValidation(product, { ...form, sumInsured: quote.sumInsured }, risk, u, underwritingReferral(draft));
+    if (validation.result === 'FAIL') throw new AppError(`Application cannot be accepted: ${validation.failures.join('; ')}`);
     const p = T.policies.insert({
       id: nextSequence('policy', 1001),
       applicationNumber: `APP-${new Date().getFullYear()}-${nextSequence('application', 500001)}`,
@@ -429,11 +730,14 @@ export const policies = {
       },
       riskDetails: risk,
       quote,
+      quoteNumber: saved?.quoteNumber || null,
+      validation,
       beneficiaries: (form.beneficiaries || []).map((b) => ({ ...b, id: newId(), sharePercent: Number(b.sharePercent) })),
       renewalCount: 0,
       history: [{ from: null, to: 'DRAFT', by: u.id, byRole: u.role, remarks: 'Application created', at: now() }],
       createdAt: now(),
     });
+    if (saved) T.quotes.update(saved.id, { policyId: p.id, convertedAt: now() });
     if (!form.saveAsDraft) return policies.submit(p.id);
     return decoratePolicy(p);
   },
@@ -443,9 +747,18 @@ export const policies = {
     const p = T.policies.find(id);
     if (!p || p.customerId !== u.id) throw new AppError('Policy not found');
     if (p.status !== 'DRAFT') throw new AppError('Only draft applications can be submitted');
+    // Re-validated at submission: a draft may be days old and other policies may have changed.
+    p.validation = applicationValidation(catalog.product(p.productId), {
+      insuredName: p.insured.name, insuredDob: p.insured.dob, insuredRelation: p.insured.relation,
+      beneficiaries: p.beneficiaries, sumInsured: p.sumInsured,
+    }, p.riskDetails || {}, u, underwritingReferral(p), p.id);
+    if (p.validation.result === 'FAIL') {
+      savePolicy(p);
+      throw new AppError(`Application cannot be accepted: ${p.validation.failures.join('; ')}`);
+    }
     p.submittedAt = now();
     movePolicy(p, 'APPLICATION_SUBMITTED', u, 'Application submitted');
-    const reason = underwritingReferral(p);
+    const reason = p.validation.result === 'REVIEW' ? p.validation.warnings.join('; ') : null;
     if (reason) {
       movePolicy(p, 'UNDER_REVIEW', null, `Referred to underwriter: ${reason}`);
       notify(p.customerId, 'POLICY', 'Application under review',
@@ -469,7 +782,7 @@ export const policies = {
   get(id) {
     const p = T.policies.find(id);
     if (!p) throw new AppError('Policy not found');
-    requireOwnerOrStaff(p.customerId);
+    requireOwnerOrStaff(p.customerId, 'POLICY', p.policyNumber || p.applicationNumber);
     return decoratePolicy(p);
   },
 
@@ -542,6 +855,10 @@ export const policies = {
     const u = requireUser(['ADMIN']);
     const p = T.policies.find(id);
     if (!p || p.status !== 'UNDER_REVIEW') throw new AppError('Only applications UNDER_REVIEW can be reviewed');
+    const needsKyc = p.validation?.checks?.some((k) => k.code === 'KYC' && k.result === 'WARN');
+    if (decision === 'APPROVE' && needsKyc && T.users.find(p.customerId)?.kycStatus !== 'VERIFIED') {
+      throw new AppError("This cover needs verified KYC. Verify the customer's KYC (Customers > KYC) before approving.");
+    }
     p.review = { notes, by: u.id, at: now() };
     if (decision === 'APPROVE') {
       movePolicy(p, 'PAYMENT_PENDING', u, `Underwriting approved. ${notes || ''}`.trim());
@@ -855,6 +1172,10 @@ function claimFileForAi(c) {
       hospitalName: c.hospitalName, insuredName: c.insuredName, claimedAmount: c.claimedAmount, filedAt: c.createdAt,
       requiredDocuments: [...new Set([...c.requiredDocuments, ...c.additionalDocumentsRequested])],
       missingDocuments: missingDocuments(c),
+      // What the policy can still pay for this claim (remaining cover, co-pay, sub-limits, waiting period).
+      quotation: p.id ? (({ available, maxPayable, estimatedPayable, deductions, warnings, notes }) => (
+        { available, maxPayable, estimatedPayable, deductions, warnings, notes }))(
+        quoteFor(p, { claimType: c.claimType, claimedAmount: c.claimedAmount, incidentDate: c.incidentDate, excludeClaimId: c.id })) : null,
     },
     policy: {
       policyNumber: p.policyNumber, productName: p.productName, productCode: p.productCode, categoryCode: p.categoryCode,
@@ -885,6 +1206,20 @@ function claimFileForAi(c) {
 }
 
 /** Reasons the AI result may not be applied without a person. Empty list = safe to auto-approve. */
+function claimValidation(p, form, excludeClaimId = null) {
+  const type = claimType(form.claimType);
+  let quote = null;
+  if (type && type.category === p.categoryCode) {
+    try {
+      quote = quoteFor(p, { claimType: type.code, claimedAmount: Number(form.claimedAmount) || 0, incidentDate: form.incidentDate || today(), excludeClaimId });
+    } catch { /* the checks below report the problem */ }
+  }
+  return validateClaim({
+    policy: p, type, form, customer: T.users.find(p.customerId), quote,
+    claims: T.claims.where((c) => c.policyId === p.id && c.id !== excludeClaimId),
+  });
+}
+
 function autoApproveBlockers(c, a, snapshot) {
   if (a.recommendation !== 'APPROVE') {
     return [`AI recommends ${a.recommendation.replace(/_/g, ' ').toLowerCase()} - a Claims Officer decides`];
@@ -910,11 +1245,48 @@ function autoApproveBlockers(c, a, snapshot) {
   }
   if (a.recommendedAmount > c.claimedAmount || a.recommendedAmount > c.sumInsured) b.push('Recommended amount is above the claimed amount or sum insured');
   if (a.recommendedAmount > AI_AUTO_APPROVE.maxAmount) b.push(`Amount is above the automatic approval limit of ${money(AI_AUTO_APPROVE.maxAmount)}`);
+  const cust = T.users.find(c.customerId);
+  if (cust?.kycStatus !== 'VERIFIED') b.push(`Customer KYC is ${humanStatus(cust?.kycStatus || 'PENDING')}`);
+  const p = T.policies.find(c.policyId);
+  if (p) {
+    const q = quoteFor(p, { claimType: c.claimType, claimedAmount: c.claimedAmount, incidentDate: c.incidentDate, excludeClaimId: c.id });
+    if (a.recommendedAmount > q.estimatedPayable) {
+      b.push(`Amount is above the quotation for this claim (${money(q.estimatedPayable)} after ${q.deductions.map((d) => d.label.toLowerCase()).join(', ') || 'limits'})`);
+    }
+    q.warnings.forEach((w) => b.push(w));
+  }
+  const pv = p ? claimValidation(p, { ...c, reportedOn: c.createdAt.slice(0, 10) }, c.id) : null;
+  pv?.checks.filter((k) => k.result !== 'PASS' && !['KYC', 'POLICY_TERMS'].includes(k.code))
+    .forEach((k) => b.push(`Policy validation: ${k.detail}`));
+  c.documents.forEach((d) => {
+    if (d.duplicateOf) b.push(`${d.fileName} was already used on claim ${d.duplicateOf}`);
+    if (!d.validation) b.push(`${d.fileName} has not been through document validation`);
+    else if (d.validation.result !== 'VALID') b.push(`Document validation: ${d.fileName} needs an officer (${d.validation.summary})`);
+  });
+  const v = a.validation;
+  if (!v) b.push('The AI response was not validated by the server');
+  else v.issues.filter((i) => i.level === 'block').forEach((i) => b.push(`Response check: ${i.message}`));
   return b;
 }
 
+const humanStatus = (s) => s.replace(/_/g, ' ').toLowerCase();
+
 function saveClaim(c) {
   return decorateClaim(T.claims.update(c.id, c));
+}
+
+function premiumsPaid(policyId) {
+  return round2(T.payments.where((t) => t.policyId === policyId && t.status === 'SUCCESS' && t.direction === 'INBOUND')
+    .reduce((s, t) => s + Number(t.amount || 0), 0));
+}
+
+/** Quotation for a policy (and optionally one claim type and amount). excludeClaimId: quote an existing claim itself. */
+function quoteFor(p, { claimType: type = null, claimedAmount = 0, incidentDate = today(), excludeClaimId = null } = {}) {
+  const product = T.products.find(p.productId) || {};
+  return claimQuote({
+    policy: p, claims: T.claims.where((c) => c.policyId === p.id), claimType: type, claimedAmount, incidentDate,
+    premiumsPaid: premiumsPaid(p.id), waitingPeriodDays: product.waitingPeriodDays || 0, excludeClaimId,
+  });
 }
 
 function findClaim(id) {
@@ -926,11 +1298,58 @@ function findClaim(id) {
 export const claims = {
   types: (category) => claimTypesFor(category),
 
+  /** Quotation for one of my policies (staff: any policy): claimable balance and estimated payout. */
+  quote(policyId, { claimType: type = null, claimedAmount = 0, incidentDate = today(), excludeClaimId = null } = {}) {
+    const p = T.policies.find(policyId);
+    if (!p) throw new AppError('Policy not found');
+    requireOwnerOrStaff(p.customerId, 'CLAIM_QUOTE', p.policyNumber);
+    return { policy: decoratePolicy(p), ...quoteFor(p, { claimType: type, claimedAmount, incidentDate, excludeClaimId }) };
+  },
+
+  /** Claim entitlements per policy. Customers get their own; staff get every customer's (or one customer's). */
+  entitlements({ customerId = null } = {}) {
+    const u = requireUser();
+    const staff = isStaff(u);
+    const owner = staff ? customerId : u.id;
+    return T.policies
+      .where((p) => p.policyNumber && (!owner || String(p.customerId) === String(owner))
+        && ['ACTIVE', 'RENEWAL_PENDING', 'EXPIRED', 'SUSPENDED'].includes(p.status))
+      .sort((a, b) => (a.customerName || '').localeCompare(b.customerName || '') || b.sumInsured - a.sumInsured)
+      .map((p) => {
+        const bal = coverBalance(p, T.claims.where((c) => c.policyId === p.id));
+        return {
+          policyId: p.id, policyNumber: p.policyNumber, productName: p.productName, productCode: p.productCode,
+          categoryCode: p.categoryCode, status: p.status, customerId: p.customerId, customerName: p.customerName,
+          startDate: p.startDate, endDate: p.endDate, claimable: decoratePolicy(p).claimable, ...bal,
+          usedPct: bal.annualLimit ? Math.round(((bal.paidOut + bal.reserved) * 100) / bal.annualLimit) : 0,
+        };
+      });
+  },
+
   /** Claim workflow steps 2-7. */
+  /** Live policy validation for the claim form (nothing is saved). */
+  precheck(policyId, form) {
+    const u = requireUser(['CUSTOMER']);
+    const p = T.policies.find(policyId);
+    if (!p || p.customerId !== u.id) throw new AppError('Please choose one of your policies');
+    return claimValidation(p, form);
+  },
+
+  /** Policy validation of a filed claim, as of today (staff and the owner). */
+  policyValidation(id) {
+    const c = findClaim(id);
+    requireOwnerOrStaff(c.customerId, 'CLAIM', c.claimNumber);
+    const p = T.policies.find(c.policyId);
+    if (!p) throw new AppError('Policy not found');
+    return claimValidation(p, { ...c, reportedOn: c.createdAt.slice(0, 10) }, c.id);
+  },
+
   submit(form) {
     const u = requireUser(['CUSTOMER']);
     const p = T.policies.find(form.policyId);
     if (!p || p.customerId !== u.id) throw new AppError('Please choose one of your policies');
+    const policyValidation = claimValidation(p, form);
+    if (policyValidation.result === 'FAIL') throw new AppError(policyValidation.failures[0]);
     const type = claimType(form.claimType);
     if (!type || type.category !== p.categoryCode) throw new AppError('This claim type is not available for this policy');
     const amount = Number(form.claimedAmount);
@@ -967,6 +1386,13 @@ export const claims = {
     if (amount > p.sumInsured) throw new AppError(`Claimed amount cannot exceed the sum insured of ${money(p.sumInsured)}`);
     const open = T.claims.where((c) => c.policyId === p.id && c.claimType === type.code && OPEN_CLAIM_STATUSES.includes(c.status));
     if (open.length) throw new AppError(`There is already an open ${type.label} on this policy`);
+    const quotation = quoteFor(p, { claimType: type.code, claimedAmount: amount, incidentDate: form.incidentDate });
+    if (quotation.coverExhausted) {
+      throw new AppError(quotation.lifeSettled ? 'A benefit has already been paid on this policy' : 'The cover on this policy has been used up for this policy year');
+    }
+    if (amount > quotation.available) {
+      throw new AppError(`Only ${money(quotation.available)} of your cover is still claimable (${money(quotation.paidOut)} paid, ${money(quotation.reserved)} held for open claims)`);
+    }
 
     const c = T.claims.insert({
       id: newId(),
@@ -994,6 +1420,11 @@ export const claims = {
       documents: [],
       history: [{ from: null, to: 'SUBMITTED', by: u.id, byRole: u.role, remarks: 'Claim submitted by customer', at: now() }],
       settlement: null,
+      policyValidation,
+      quotation: {
+        estimatedPayable: quotation.estimatedPayable, maxPayable: quotation.maxPayable, available: quotation.available,
+        deductions: quotation.deductions, warnings: quotation.warnings, notes: quotation.notes, quotedAt: quotation.quotedAt,
+      },
       createdAt: now(),
     });
     notify(u.id, 'CLAIM', `Claim submitted: ${c.claimNumber}`,
@@ -1008,16 +1439,67 @@ export const claims = {
 
   get(id) {
     const c = findClaim(id);
-    requireOwnerOrStaff(c.customerId);
+    requireOwnerOrStaff(c.customerId, 'CLAIM', c.claimNumber);
     return decorateClaim(c);
   },
 
   attachDocument(id, document) {
     const c = findClaim(id);
-    const u = requireOwnerOrStaff(c.customerId);
+    const u = requireOwnerOrStaff(c.customerId, 'CLAIM', c.claimNumber, 'UPDATE');
     if (['SETTLED', 'REJECTED', 'CLOSED'].includes(c.status)) throw new AppError('This claim is closed for new documents');
-    c.documents = [...c.documents, { documentId: document.id, documentType: document.documentType, fileName: document.fileName, uploadedBy: u.id, uploadedAt: now() }];
+    const hash = document.sha256 || T.documents.find(document.id)?.sha256;
+    const mineHere = c.documents.map((d) => T.documents.find(d.documentId)?.sha256).filter(Boolean);
+    if (hash && mineHere.includes(hash)) throw new AppError('This exact file is already attached to this claim');
+    let duplicateOf = null;
+    if (hash) {
+      const earlier = T.documents.where((d) => d.sha256 === hash && d.id !== document.id && d.ownerType === 'CLAIM' && String(d.referenceId) !== String(c.id))[0];
+      const other = earlier && T.claims.find(earlier.referenceId);
+      if (other) {
+        duplicateOf = other.claimNumber;
+        logAccess(u, 'UPLOAD', 'CLAIM', c.claimNumber, c.customerId, 'ALLOWED', `Document ${document.fileName} is identical to one on claim ${other.claimNumber}`);
+      }
+    }
+    c.documents = [...c.documents, {
+      documentId: document.id, documentType: document.documentType, fileName: document.fileName, uploadedBy: u.id, uploadedAt: now(),
+      duplicateOf, validation: null,
+    }];
     return saveClaim(c);
+  },
+
+  /**
+   * Document validation: the AI reads the document (type, name, dates, amounts, signs of editing) and the AI server
+   * compares it with the claim in code. Result VALID or REVIEW (an officer looks). A document is never refused by the AI.
+   */
+  async validateDocument(id, documentId) {
+    const c = findClaim(id);
+    requireOwnerOrStaff(c.customerId, 'CLAIM', c.claimNumber, 'UPDATE');
+    const entry = c.documents.find((d) => String(d.documentId) === String(documentId));
+    const doc = T.documents.find(documentId);
+    if (!entry || !doc) throw new AppError('Document not found on this claim');
+    let validation;
+    try {
+      const r = await validateDocumentWithAi({
+        declaredType: entry.documentType,
+        claim: {
+          claimNumber: c.claimNumber, claimType: c.claimType, claimTypeLabel: claimType(c.claimType)?.label || c.claimType,
+          categoryCode: c.categoryCode, insuredName: c.insuredName, customerName: c.customerName, incidentDate: c.incidentDate,
+          incidentLocation: c.incidentLocation, hospitalName: c.hospitalName, claimedAmount: c.claimedAmount, filedAt: c.createdAt,
+        },
+        document: { documentId: String(doc.id), documentType: entry.documentType, fileName: doc.fileName, contentType: doc.contentType,
+          blobName: doc.blobName || null, dataUrl: doc.blobName ? null : doc.dataUrl || null },
+      });
+      validation = { ...r, checkedAt: now() };
+    } catch (e) {
+      validation = { result: 'REVIEW', unavailable: true, checks: [], summary: `Document check not available: ${e.message}`, checkedAt: now() };
+    }
+    if (entry.duplicateOf) {
+      validation.result = 'REVIEW';
+      validation.checks = [{ check: 'DUPLICATE_FILE', result: 'FAIL', detail: `The same file was already submitted on claim ${entry.duplicateOf}` }, ...validation.checks];
+      validation.summary = `Already used on claim ${entry.duplicateOf}. ${validation.summary}`;
+    }
+    const fresh = findClaim(id); // the claim may have changed while the AI was reading
+    fresh.documents = fresh.documents.map((d) => (String(d.documentId) === String(documentId) ? { ...d, validation } : d));
+    return saveClaim(fresh);
   },
 
   submitDocuments(id) {
@@ -1078,6 +1560,11 @@ export const claims = {
     if (!(amount > 0)) throw new AppError('Approved amount must be greater than 0');
     if (amount > c.claimedAmount) throw new AppError('Approved amount cannot exceed the claimed amount');
     if (amount > c.sumInsured) throw new AppError('Approved amount cannot exceed the sum insured');
+    const p = T.policies.find(c.policyId);
+    const q = p && quoteFor(p, { claimType: c.claimType, claimedAmount: amount, incidentDate: c.incidentDate, excludeClaimId: c.id });
+    if (q && amount > q.available) {
+      throw new AppError(`Only ${money(q.available)} of this policy's cover is left after other claims`);
+    }
     approveClaim(c, amount, remarks, u);
     return saveClaim(c);
   },
@@ -1184,6 +1671,14 @@ export const documents = {
     const u = requireUser();
     if (!file) throw new AppError('Please choose a file');
     if (!ALLOWED_TYPES[file.type]) throw new AppError('Only PDF, JPG and PNG files are allowed');
+    if (!file.size) throw new AppError('The file is empty');
+    // The real content must match the declared type: a renamed .exe or .html is refused even if it is called .pdf.
+    const actual = await sniffFileType(file);
+    if (actual !== file.type) {
+      logAccess(u, 'UPLOAD', 'DOCUMENT', null, u.id, 'DENIED', `Content does not match ${ALLOWED_TYPES[file.type]} (${safeFileName(file.name)})`);
+      throw new AppError(`This file is not a real ${ALLOWED_TYPES[file.type]} file. Please upload the original document.`);
+    }
+    if (!['CUSTOMER', 'CLAIM', 'KYC'].includes(ownerType)) throw new AppError('Unknown document owner type');
     const store = await storageStatus();
     const maxBytes = store.blob ? store.maxMb * 1024 * 1024 : MAX_UPLOAD_BYTES;
     if (file.size > maxBytes) {
@@ -1191,7 +1686,8 @@ export const documents = {
     }
     const record = {
       id: newId(), ownerUserId: u.id, ownerType, referenceId, documentType: documentType || 'OTHER',
-      fileName: file.name.replace(/[^\w.\- ]/g, '_'), contentType: file.type, size: file.size, uploadedAt: now(),
+      fileName: safeFileName(file.name), contentType: file.type, size: file.size, uploadedAt: now(),
+      sha256: await fileSha256(file),
     };
     if (store.blob) {
       const saved = await uploadToBlob(file, { ownerUserId: u.id, ownerType, documentType: record.documentType, referenceId });
@@ -1210,6 +1706,7 @@ export const documents = {
     if (!d) return;
     if (u.role !== 'ADMIN' && d.ownerUserId !== u.id) throw new AppError('You can only delete your own documents');
     if (d.ownerType === 'CLAIM' && u.role !== 'ADMIN') throw new AppError('Documents attached to a claim cannot be deleted');
+    if (d.ownerType === 'KYC' && u.role !== 'ADMIN') throw new AppError('KYC documents cannot be deleted; submit a new one instead');
     T.documents.delete(id);
     if (d.blobName) deleteBlob(d.blobName);
   },
@@ -1217,7 +1714,12 @@ export const documents = {
   async open(id, mode = 'download') {
     const d = T.documents.find(id);
     if (!d) throw new AppError('Document not found');
-    requireOwnerOrStaff(d.ownerUserId);
+    const viewer = requireUser();
+    if (d.ownerType === 'KYC' && viewer.role === 'AGENT') {
+      logAccess(viewer, 'DOWNLOAD', 'KYC_DOCUMENT', d.fileName, d.ownerUserId, 'DENIED', 'Agents cannot open identity documents');
+      throw new AppError('Only KYC officers (admins) can open identity documents');
+    }
+    requireOwnerOrStaff(d.ownerUserId, d.ownerType === 'KYC' ? 'KYC_DOCUMENT' : 'DOCUMENT', d.fileName, 'DOWNLOAD');
     if (d.blobName) {
       // Open the tab first (browsers block pop-ups opened after a network wait), then point it at the SAS link.
       const tab = mode === 'view' ? window.open('', '_blank') : null;
@@ -1300,6 +1802,123 @@ function certificateHtml(p, h) {
 <p style="margin-top:50px;text-align:right"><i>Authorised Signatory<br>SecureLife Insurance Co. Ltd.</i></p></div>
 <button onclick="window.print()">Print / Save as PDF</button></body></html>`;
 }
+
+// =====================================================================================
+// KYC: validate the ID number, read the document with AI, auto-verify only when every check passes
+// =====================================================================================
+
+const KYC_ACTOR = { id: null, role: 'KYC_AI' };
+
+async function sha256(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function setKycStatus(userId, status, kycPatch, by, remarks) {
+  const u = T.users.find(userId);
+  const history = [...(u.kyc?.history || []), { status, by: by.id ?? null, byRole: by.role, remarks, at: now() }];
+  return T.users.update(userId, { kycStatus: status, kyc: { ...(u.kyc || {}), ...kycPatch, status, history } });
+}
+
+export const kyc = {
+  documentTypes: KYC_DOCUMENTS,
+
+  /**
+   * form: { documentType, documentNumber, expiryDate?, file }.
+   * Statuses: PENDING -> UNDER_REVIEW (a KYC officer decides) or VERIFIED (every check passed). Never rejected by the AI.
+   */
+  async submit(form) {
+    const u = requireUser(['CUSTOMER']);
+    const full = T.users.find(u.id);
+    if (full.kycStatus === 'VERIFIED') throw new AppError('Your KYC is already verified');
+    if (full.kycStatus === 'UNDER_REVIEW') throw new AppError('Your KYC is already being reviewed. We will notify you.');
+    const rule = KYC_DOCUMENTS[form.documentType];
+    const { number, error } = validateKycNumber(form.documentType, form.documentNumber);
+    if (error) throw new AppError(error);
+    if (rule.expires) {
+      if (!form.expiryDate) throw new AppError('Enter the expiry date printed on the document');
+      if (form.expiryDate < today()) throw new AppError('This document has expired. Please use a valid document.');
+    }
+    if (!full.fullName || !full.dateOfBirth) throw new AppError('Add your full name and date of birth in My Profile first');
+    if (!form.file) throw new AppError('Please choose the scan or photo of the document');
+    if (form.file.type === 'image/png' || form.file.type === 'image/jpeg' || form.file.type === 'application/pdf') {
+      if (form.file.size < 10 * 1024) throw new AppError('The file is too small to be a readable scan. Upload a clearer copy.');
+    }
+    const numberHash = await sha256(`${form.documentType}:${number}`);
+    if (T.users.where((x) => x.id !== u.id && x.kyc?.numberHash === numberHash).length) {
+      logAccess(u, 'SUBMIT', 'KYC', u.customerCode, u.id, 'DENIED', 'ID number already linked to another account');
+      throw new AppError('This document cannot be used for verification. Please contact support.');
+    }
+
+    const doc = await documents.upload(form.file, { ownerType: 'KYC', referenceId: u.id, documentType: form.documentType });
+    const base = {
+      documentType: form.documentType, numberMasked: maskNumber(number), numberHash, expiryDate: form.expiryDate || null,
+      documentId: doc.id, fileName: doc.fileName, submittedAt: now(), ai: null, reviewedBy: null, reviewedAt: null, remarks: '',
+    };
+
+    let ai = null;
+    try {
+      ai = await verifyKycWithAi({
+        documentType: form.documentType, documentNumber: number, fullName: full.fullName, dateOfBirth: full.dateOfBirth,
+        expiryDate: form.expiryDate || null,
+        document: { documentId: String(doc.id), documentType: form.documentType, fileName: doc.fileName, contentType: doc.contentType,
+          blobName: doc.blobName || null, dataUrl: doc.blobName ? null : doc.dataUrl || null },
+      });
+    } catch (e) {
+      ai = { recommendation: 'REVIEW', checks: [], summary: `AI check not available: ${e.message}`, unavailable: true };
+    }
+    const autoOk = ai.recommendation === 'VERIFY' && ai.checks.length > 0 && ai.checks.every((c) => ['PASS', 'NOT_APPLICABLE'].includes(c.result));
+    base.ai = { ...ai, checkedAt: now() };
+    if (autoOk) {
+      setKycStatus(u.id, 'VERIFIED', base, KYC_ACTOR, 'All automatic checks passed');
+      notify(u.id, 'ACCOUNT', 'KYC verified', `Your ${rule.label} was verified. Thank you!`);
+    } else {
+      setKycStatus(u.id, 'UNDER_REVIEW', base, KYC_ACTOR, ai.summary);
+      notify(u.id, 'ACCOUNT', 'KYC under review', `We received your ${rule.label}. A KYC officer will check it within 1 working day.`);
+    }
+    return publicUser(T.users.find(u.id));
+  },
+
+  mine() {
+    const u = requireUser(['CUSTOMER']);
+    const k = publicUser(T.users.find(u.id)).kyc;
+    if (!k) return null;
+    // The customer sees the checks and the next step, not the officer's policy guidance.
+    const ai = k.ai && { ...k.ai, policy: k.ai.policy ? { customerMessage: k.ai.policy.customerMessage } : undefined };
+    return { ...k, ai };
+  },
+
+  /** Admin: customers whose KYC needs a person. */
+  queue() {
+    requireUser(['ADMIN']);
+    return T.users.where((x) => x.role === 'CUSTOMER' && x.kycStatus === 'UNDER_REVIEW').map(publicUser);
+  },
+
+  /** Admin: full KYC record of one customer (logged). */
+  get(userId) {
+    const me = requireUser(['ADMIN']);
+    const x = T.users.find(userId);
+    if (!x) throw new AppError('Customer not found');
+    logAccess(me, 'VIEW', 'KYC', x.customerCode, x.id);
+    return publicUser(x);
+  },
+
+  /** decision: VERIFY or REJECT. Rejections need a reason the customer will see. */
+  review(userId, decision, remarks) {
+    const me = requireUser(['ADMIN']);
+    const x = T.users.find(userId);
+    if (!x || x.role !== 'CUSTOMER') throw new AppError('Customer not found');
+    if (decision === 'REJECT' && (!remarks || remarks.trim().length < 10)) {
+      throw new AppError('Tell the customer why (at least 10 characters)');
+    }
+    const status = decision === 'VERIFY' ? 'VERIFIED' : 'REJECTED';
+    const out = setKycStatus(userId, status, { reviewedBy: me.id, reviewedAt: now(), remarks: (remarks || '').trim() }, me, remarks || 'Verified by KYC officer');
+    logAccess(me, 'UPDATE', 'KYC', x.customerCode, x.id, 'ALLOWED', `KYC ${status.toLowerCase()}`);
+    notify(userId, 'ACCOUNT', status === 'VERIFIED' ? 'KYC verified' : 'KYC not accepted',
+      status === 'VERIFIED' ? 'Your identity documents have been verified.' : `Please upload your KYC document again. Reason: ${remarks.trim()}`);
+    return publicUser(out);
+  },
+};
 
 // =====================================================================================
 // Admin dashboard & reports (replaces the Admin Service)
@@ -1396,7 +2015,7 @@ export async function initDatabase() {
   write('counters', { product: 99 });
 
   const mkUser = async (fullName, email, password, phone, role, extra = {}) => T.users.insert({
-    id: nextSequence('user'), email, passwordHash: await hashPassword(email, password), fullName, phone, role, active: true,
+    id: nextSequence('user'), email, passwordHash: await hashPassword(password), fullName, phone, role, active: true,
     createdAt: addDays(today(), -200) + 'T09:00:00.000Z', ...extra,
   });
   await mkUser('System Administrator', 'admin@insurance.com', 'Admin@123', '9876500001', 'ADMIN');
@@ -1462,6 +2081,8 @@ function seedSamplePolicies(arjun, priya) {
     addDays(t, -75), { beneficiaries: [{ id: newId(), fullName: 'Kavya Mehta', relationship: 'SPOUSE', sharePercent: 100 }], riskDetails: { preExistingConditions: 'None' } });
   issue(arjun, 'VEHICLE_FOUR_WHEELER', { sumInsured: 650000, termYears: 1, dob: '1990-05-14', vehicleAge: 3, paymentFrequency: 'ANNUAL' },
     addDays(t, -330), { riskDetails: { registrationNumber: 'KA01MJ4521', make: 'Hyundai', model: 'Creta', fuelType: 'PETROL', vehicleAge: 3 } });
+  issue(priya, 'HEALTH_INDIVIDUAL', { sumInsured: 1000000, termYears: 1, dob: '1985-11-02', paymentFrequency: 'ANNUAL' },
+    addDays(t, -120), { riskDetails: { preExistingConditions: 'None' } });
   issue(priya, 'LIFE_TERM', { sumInsured: 10000000, termYears: 25, dob: '1985-11-02', paymentFrequency: 'MONTHLY', riders: ['ACCIDENTAL_DEATH'] },
     addDays(t, -140), { beneficiaries: [{ id: newId(), fullName: 'Rohan Sharma', relationship: 'SPOUSE', sharePercent: 60 }, { id: newId(), fullName: 'Anaya Sharma', relationship: 'DAUGHTER', sharePercent: 40 }] });
   const home = issue(priya, 'HOME_COMPREHENSIVE', { sumInsured: 8000000, termYears: 1, dob: '1985-11-02', paymentFrequency: 'ANNUAL' },

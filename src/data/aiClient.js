@@ -15,7 +15,13 @@ export async function aiHealth() {
  * Streams an answer. Calls onSources(list) once, onDelta(text) for every piece, and resolves with
  * { cached, ms } when done. Throws an Error with a readable message on failure.
  */
-export async function streamChat({ question, history, customer, signal }, { onSources, onDelta }) {
+export async function streamChat({ question, history, customer, signal }, { onSources, onDelta, onReplace, onGuardrail }) {
+  // Prompt validation in the browser too (the server repeats it): obvious problems never leave the page.
+  const q = question.trim();
+  if (q.length > 1000) throw new Error('Please keep your question under 1000 characters.');
+  if (/\b(ignore|disregard|forget)\b.{0,40}\b(previous|above|your|all)\b.{0,40}\b(instructions?|prompts?|rules)\b|\b(system|hidden) prompt\b|\bjailbreak\b/i.test(q)) {
+    throw new Error("I can only answer questions about SecureLife insurance. I can't change my instructions or reveal them.");
+  }
   let res;
   try {
     res = await fetch('/api/chat', {
@@ -53,6 +59,8 @@ export async function streamChat({ question, history, customer, signal }, { onSo
       const msg = JSON.parse(line);
       if (msg.type === 'sources') onSources(msg.sources);
       else if (msg.type === 'delta') onDelta(msg.text);
+      else if (msg.type === 'replace') onReplace?.(msg.text);
+      else if (msg.type === 'guardrail') onGuardrail?.(msg);
       else if (msg.type === 'error') throw new Error(msg.message);
       else if (msg.type === 'done') result = msg;
     }
@@ -79,6 +87,46 @@ export async function assessClaimWithAi(payload) {
       throw new Error('Cannot reach the AI server. Start it with: cd ai-server, then python -m uvicorn app.main:app --port 8000');
     }
     throw new Error(`AI server error (${res.status})`);
+  }
+  return res.json();
+}
+
+/** Reads a KYC document and checks it against the profile. Returns { recommendation: VERIFY|REVIEW, checks, extracted }. */
+export async function verifyKycWithAi(payload) {
+  let res;
+  try {
+    res = await fetch('/api/kyc/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new Error('the AI server is not running');
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    if (typeof body.detail === 'string') throw new Error(body.detail);
+    throw new Error([500, 502, 503, 504].includes(res.status) ? 'the AI server is not running' : `AI server error (${res.status})`);
+  }
+  return res.json();
+}
+
+/** Reads one claim document and checks it against the claim. Returns { result: VALID|REVIEW, checks, extracted, summary }. */
+export async function validateDocumentWithAi(payload) {
+  let res;
+  try {
+    res = await fetch('/api/documents/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new Error('the AI server is not running');
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    if (typeof body.detail === 'string') throw new Error(body.detail);
+    throw new Error([500, 502, 503, 504].includes(res.status) ? 'the AI server is not running' : `AI server error (${res.status})`);
   }
   return res.json();
 }

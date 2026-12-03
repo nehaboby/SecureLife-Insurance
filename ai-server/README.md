@@ -70,6 +70,42 @@ every required document present and readable, and no concerns or red flags. **Th
 Rejections, partial payments and anything uncertain wait for a Claims Officer, who must confirm they checked the
 documents before rejecting a claim the AI recommended rejecting. Set `enabled: false` to make every result a recommendation only.
 
+## Claim quotation, KYC, guardrails and record access
+
+| Feature | Where | How it works |
+|---|---|---|
+| Claim quotation | Customer: **Claim Quotation**, Submit a Claim, claim page. Admin: **Claim Entitlements**, claim review | `src/data/claimQuote.js`: sum insured minus paid and open claims in the policy year = claimable. The estimate applies co-pay, sub-limits, deductibles, waiting period and restoration from the product wordings. Claims above the claimable balance are refused, and AI auto-approval is blocked above the quotation. |
+| KYC | Customer: **KYC Verification**. Admin: Customers, then **KYC** | The number format is checked first (Aadhaar check digit, PAN, passport, DL, voter ID), and the same ID can't be used on two accounts. `app/kyc_ai.py`: the AI only extracts what is printed, and code compares name, DOB, number and expiry. Verified automatically only if every check passes; otherwise a KYC officer decides. Never rejected by AI. Only the last 4 characters are stored. |
+| Prompt validation | `app/guardrails.py` (and a first check in the browser) | Refuses injection and jailbreak attempts, long or repeated text. Removes card, Aadhaar, PAN, OTP/password, email and phone before the model sees the question. Rate limits: chat 20/min, assessment 10/min, KYC 6/min per client. |
+| LLM response validation | `guardrails.OutputFilter`, `validate_answer`, `claims_ai.validate_assessment` | Chat: PII, other customers' policy and claim numbers, and invalid citations are removed while streaming. A leaked system prompt is withheld; promises about claim decisions get a disclaimer. Claims: the decision must agree with the checks (APPROVE with a FAIL, or REJECT with no FAIL, is downgraded). Confidence is calibrated. Injection in documents becomes a red flag. The customer wording is cleaned. Any "block" issue stops auto-approval. |
+| Record access | `src/data/api.js` (`requireOwnerOrStaff`, `audit`) | Customers only see their own records. Agents see masked email and phone and can't open ID documents. Every staff view and every refused attempt goes to **Access Log** (admin), and customers see "Who opened my records" in My Profile. |
+
+Test: `$env:AI_SERVER="http://localhost:8000"; .\.venv\Scripts\python scripts\test_sample_claims.py` prints the response validation for each sample claim. Sample KYC cards are in `sample-kyc-docs/`.
+
+## Policy quotes, policy validation, document validation and the KYC RAG pipeline
+
+| Feature | Where | How it works |
+|---|---|---|
+| Policy quotes | Customer: **Get a Quote** | Prices every plan in a category for the same cover (cheapest first). A saved quote (`QTE-...`) holds its premium for 30 days; **Apply** opens the application with the quote, and the held price is used if the cover details and age are unchanged. `quotes` in `src/data/api.js`. |
+| Policy validation (applications) | Apply page (live), policy page | `src/data/policyValidation.js` `validateApplication`: plan on sale, KYC (cover above Rs 10 lakh needs verified KYC; the underwriter cannot approve before it), insured person vs profile and relationship ages, duplicate policy, vehicle already insured, total cover per person, nominees, health declaration, trip dates, underwriting limits. FAIL refuses the application; WARN sends it to an underwriter. |
+| Policy validation (claims) | Submit a Claim (live), claim page, officer review | `validateClaim`: claim type covered (riders, term plans), policy in force, incident in the cover period, premium paid on the incident date (grace period), reported on time, cover available, duplicate claim, KYC. FAIL refuses the claim; WARN blocks AI auto-approval. |
+| Document validation | Runs after each claim upload; officer: **Check documents** | Browser: real file type, SHA-256 fingerprint; the same file twice on one claim is refused, a file already used on another claim is flagged. AI server `POST /api/documents/validate` (`app/document_ai.py`): the model reads type, name, date, issuer and total; code checks type match, name vs insured, date vs incident, bill total vs claimed, issuer vs hospital, specimen/editing/injection. Result VALID or REVIEW, never a refusal. Unchecked or REVIEW documents block AI auto-approval. |
+| KYC RAG pipeline | KYC officer: Customers → KYC; customer: KYC page | `knowledge/kyc/kyc-policy.md` is indexed with `category: KYC`. After the document checks, `kyc_ai.policy_guidance` turns the checks that need attention into a query, retrieves only KYC policy passages (`strict` category filter), and the model writes cited guidance for the officer, a suggested next step and a message for the customer. `validate_guidance` keeps only real checks and real citations, removes PII, and replaces customer wording that mentions rejection, fraud or the AI. The guidance never changes the VERIFY/REVIEW result. |
+
+After changing `knowledge/kyc/`, run `python ingest.py` again.
+
+## Security guardrails (app-wide)
+
+| Area | Rule | Code |
+|---|---|---|
+| Passwords | Stored as PBKDF2-SHA256 (210,000 iterations, random salt per user). Old SHA-256 hashes are upgraded at the next login. 8+ characters with upper, lower, digit and symbol; common passwords, the user's name or email, and the last 3 passwords are refused. | `src/data/security.js`, `auth` in `src/data/api.js` |
+| Login lockout | 5 wrong passwords in a row lock the account for 15 minutes and notify the customer. An admin can unlock it under **Customers**. Unknown emails get the same message, so the form does not reveal who has an account. | `auth.login`, `users.unlock` |
+| Sessions | Signed out after 15 minutes without activity (warning 60 s before) or 8 hours in total. Changing the password or deactivating the account signs out every other session. The login page says why you were signed out. | `sessionState`, `session`, `useSessionGuard` in `Layouts.jsx` |
+| Security log | Logins, failed attempts, lockouts, unlocks, logouts, password changes, session ends and refused uploads go to **Access Log**. Customers see their own under **My Profile → Sign-in & security activity**. | `logAccess`, `audit.mySecurityActivity` |
+| Uploads | The first bytes must really be PDF, PNG or JPEG (a renamed .exe or .html is refused), file names are cleaned, empty files are refused. Checked in the browser and again on the server. | `sniffFileType`, `POST /api/files` |
+| AI server | CORS limited to the app's origin and its methods/headers; security headers on every response (nosniff, DENY framing, no-referrer, CSP, no-store); requests above `MAX_REQUEST_MB` (40) refused; rate limits on uploads, file links and checks; `/api/reload` only from this machine or with `X-Admin-Token` = `ADMIN_TOKEN`. | `security_guard` in `app/main.py` |
+| Web app | Security headers in dev; a strict Content-Security-Policy for the built app (`npm run build`, `npm run preview`). No source maps in the build. | `vite.config.js` |
+
 ## Troubleshooting
 
 | Message | Fix |

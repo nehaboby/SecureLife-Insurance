@@ -26,6 +26,9 @@ import PolicyDocuments from './pages/customer/PolicyDocuments';
 import UploadDocuments from './pages/customer/UploadDocuments';
 import Notifications from './pages/customer/Notifications';
 import AiAssistant from './pages/customer/AiAssistant';
+import ClaimQuote from './pages/customer/ClaimQuote';
+import PolicyQuotes from './pages/customer/PolicyQuotes';
+import Kyc from './pages/customer/Kyc';
 
 import AdminOverview from './pages/admin/Overview';
 import Customers from './pages/admin/Customers';
@@ -38,6 +41,8 @@ import Payments from './pages/admin/Payments';
 import Reports from './pages/admin/Reports';
 import ContactMessages from './pages/admin/ContactMessages';
 import DemoData from './pages/admin/DemoData';
+import Entitlements from './pages/admin/Entitlements';
+import AccessLog from './pages/admin/AccessLog';
 
 function NotFound() {
   return (
@@ -77,6 +82,9 @@ export default function App() {
           <Route path="renew" element={<RenewPolicy />} />
           <Route path="claims" element={<MyClaims />} />
           <Route path="claims/new" element={<SubmitClaim />} />
+          <Route path="claim-quote" element={<ClaimQuote />} />
+          <Route path="quotes" element={<PolicyQuotes />} />
+          <Route path="kyc" element={<Kyc />} />
           <Route path="claims/:id" element={<ClaimDetails />} />
           <Route path="documents" element={<PolicyDocuments />} />
           <Route path="uploads" element={<UploadDocuments />} />
@@ -95,6 +103,8 @@ export default function App() {
           <Route path="claims" element={<ManageClaims />} />
           <Route path="claims/:id" element={<ClaimReview />} />
           <Route path="settlements" element={<Settlements />} />
+          <Route path="entitlements" element={<Entitlements />} />
+          <Route path="access-log" element={<AccessLog />} />
           <Route path="payments" element={<Payments />} />
           <Route path="reports" element={<Reports />} />
           <Route path="messages" element={<ContactMessages />} />

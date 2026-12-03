@@ -11,11 +11,12 @@ import asyncio
 import base64
 import binascii
 import json
+import re
 from io import BytesIO
 
 from pydantic import BaseModel, Field
 
-from . import config, storage
+from . import config, guardrails, storage
 
 MAX_DOCUMENTS = 12
 MAX_IMAGES = 8                  # images sent to the model across all documents
@@ -39,6 +40,8 @@ Check each area and report it in "checks" (one entry per area, in this order):
   events. Use NOT_APPLICABLE when the claim type needs no such report.
 - CLAIM_HISTORY: frequency of earlier claims, earlier rejections, the same bills or incident claimed twice.
 - AMOUNT: the amount the documents actually support, compared with the claimed amount and sum insured.
+  claim.quotation (when present) is the system's calculation of the remaining cover, co-payment, sub-limits and
+  waiting period: never recommend more than quotation.estimatedPayable.
 
 Decision rules:
 - APPROVE: every required document is present and readable, the documents support the claim, no exclusion
@@ -261,12 +264,14 @@ async def assess(req: AssessRequest, client, embed, retriever) -> dict:
     except json.JSONDecodeError as e:
         raise RuntimeError("The model did not return a valid assessment. Please run it again.") from e
 
-    return {
-        **_normalise(result, claim, policy, {d.documentId for d in req.documents}),
-        "documentsRead": doc_status,
-        "sources": sources,
-        "model": config.CHAT_DEPLOYMENT,
-    }
+    # 4. Prompt-injection scan of everything the customer wrote or uploaded (done in code, not by the model).
+    texts = [str(claim.get("description") or ""), str(claim.get("incidentLocation") or "")]
+    texts += [p["text"] for p in doc_parts if p.get("type") == "text"]
+    injection = sorted({hit for t in texts for hit in guardrails.scan_injection(t)})
+
+    normalised = _normalise(result, claim, policy, {d.documentId for d in req.documents})
+    validated = validate_assessment(normalised, claim, len(passages), doc_status, injection)
+    return {**validated, "documentsRead": doc_status, "sources": sources, "model": config.CHAT_DEPLOYMENT}
 
 
 def _normalise(r: dict, claim: dict, policy: dict, doc_ids: set[str]) -> dict:
@@ -309,3 +314,91 @@ def _normalise(r: dict, claim: dict, policy: dict, doc_ids: set[str]) -> dict:
         "customerReason": str(r.get("customerReason") or "")[:600],
         "citations": [int(n) for n in r.get("citations") or [] if isinstance(n, int)][:10],
     }
+
+
+INTERNAL_WORDS = re.compile(r"\b(fraud\w*|suspicious|red flags?|scor(e|ing)|risk model|blacklist\w*|AI|model|LLM)\b", re.I)
+
+
+def validate_assessment(a: dict, claim: dict, passage_count: int, doc_status: list[dict], injection: list[str]) -> dict:
+    """Response validation: the recommendation must agree with the model's own findings and the facts we know.
+
+    Each issue has a level: "block" (the app will not apply the result automatically) or "info".
+    """
+    issues: list[dict] = []
+    adjustments: list[str] = []
+    checks = {c["area"]: c["result"] for c in a["checks"]}
+    fails = [k for k, v in checks.items() if v == "FAIL"]
+    concerns = [k for k, v in checks.items() if v == "CONCERN"]
+    read_ok = {d["documentId"] for d in doc_status if d.get("read")}
+    unread = [d for d in doc_status if not d.get("read")]
+
+    def issue(level: str, msg: str) -> None:
+        issues.append({"level": level, "message": msg})
+
+    # Consistency between the decision and the checks.
+    if a["recommendation"] == "APPROVE" and fails:
+        a["recommendation"] = "NEEDS_MORE_INFO"
+        adjustments.append(f"APPROVE changed to NEEDS_MORE_INFO: the model marked {', '.join(fails)} as FAIL")
+    if a["recommendation"] == "APPROVE" and claim.get("missingDocuments"):
+        a["recommendation"] = "NEEDS_MORE_INFO"
+        adjustments.append("APPROVE changed to NEEDS_MORE_INFO: required documents are missing")
+    if a["recommendation"] == "APPROVE" and not (a["recommendedAmount"] > 0):
+        a["recommendation"] = "NEEDS_MORE_INFO"
+        adjustments.append("APPROVE changed to NEEDS_MORE_INFO: no payable amount was given")
+    if a["recommendation"] == "REJECT" and not fails:
+        a["recommendation"] = "NEEDS_MORE_INFO"
+        adjustments.append("REJECT changed to NEEDS_MORE_INFO: no check failed, so the rejection has no stated basis")
+    if a["recommendation"] == "REJECT" and checks.get("POLICY") == "FAIL" and not a["citations"]:
+        issue("info", "The rejection cites no policy passage; check the policy wording yourself")
+    if a["recommendation"] != "APPROVE":
+        a["recommendedAmount"] = a["recommendedAmount"] if a["recommendation"] == "NEEDS_MORE_INFO" else 0.0
+
+    # Citations must point at passages that were actually given.
+    bad = [n for n in a["citations"] if not 1 <= n <= passage_count]
+    if bad:
+        a["citations"] = [n for n in a["citations"] if 1 <= n <= passage_count]
+        issue("info", f"Removed citations to passages that do not exist: {bad}")
+
+    # The model must not describe documents it could not read.
+    for d in a["documents"]:
+        if d["documentId"] not in read_ok and d["keyFacts"]:
+            d["keyFacts"] = ""
+            d["issues"] = "The AI could not read this document; facts it reported were removed."
+            issue("block", f"The model described document {d['documentId']} although it could not be read")
+
+    # Prompt injection found in the description or documents.
+    if injection:
+        a["redFlags"] = [*a["redFlags"], "Claim text or a document contains instructions aimed at the AI assessor: "
+                         + "; ".join(f'"{h}"' for h in injection[:3])]
+        issue("block", "Possible prompt injection in the claim or its documents")
+
+    # The text that may be shown to the customer: no personal data, no internal language.
+    reason, found = guardrails.redact_pii(a["customerReason"])
+    if found:
+        issue("info", f"Removed {', '.join(found)} from the customer reason")
+    if INTERNAL_WORDS.search(reason):
+        issue("info", "The customer reason used internal wording and was replaced with a neutral one")
+        reason = {"APPROVE": "Your claim is supported by the documents provided.",
+                  "REJECT": "Your claim is not payable under the terms of your policy. A Claims Officer will explain the reason.",
+                  }.get(a["recommendation"], "We need to look at some details of your claim before we can decide.")
+    a["customerReason"] = reason
+    if not a["summary"].strip():
+        issue("block", "The model returned no summary")
+
+    # Calibrated confidence: the model tends to say 1.0; concerns and unreadable files lower it.
+    calibrated = a["confidence"] - 0.1 * len(concerns) - 0.25 * len(unread) - (0.2 if injection else 0)
+    if adjustments:
+        calibrated = min(calibrated, 0.5)
+    calibrated = round(max(0.0, min(1.0, calibrated)), 2)
+    if calibrated != a["confidence"]:
+        adjustments.append(f"Confidence {a['confidence']:.2f} calibrated to {calibrated:.2f}")
+        a["modelConfidence"], a["confidence"] = a["confidence"], calibrated
+
+    for msg in adjustments:
+        issue("block" if "changed to" in msg else "info", msg)
+    a["validation"] = {
+        "passed": not any(i["level"] == "block" for i in issues),
+        "issues": issues,
+        "checkedAt": "server",
+    }
+    return a

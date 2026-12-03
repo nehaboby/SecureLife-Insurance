@@ -3,6 +3,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import { claims, policies } from '../../data/api';
 import { today } from '../../data/dates';
 import { Alert, Card, Empty, Field, PageHeader } from '../../components/ui';
+import { CoverMeter, QuoteBreakdown } from '../../components/ClaimQuoteParts';
+import { PolicyValidation } from '../../components/Validation';
 import { date, humanize, money } from '../../utils/format';
 
 /** Claim workflow steps 2-6: choose policy and claim type, describe the incident. */
@@ -16,6 +18,16 @@ export default function SubmitClaim() {
   const types = policy ? claims.types(policy.categoryCode) : [];
   const type = types.find((t) => t.code === form.claimType) || types[0];
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+  let quote = null;
+  if (policy && type) {
+    try {
+      quote = claims.quote(policy.id, { claimType: type.code, claimedAmount: Number(form.claimedAmount) || 0, incidentDate: form.incidentDate });
+    } catch { /* shown on submit */ }
+  }
+  let check = null;
+  if (policy && type) {
+    try { check = claims.precheck(policy.id, { ...form, claimType: type.code }); } catch { /* shown on submit */ }
+  }
 
   const submit = (e) => {
     e.preventDefault();
@@ -59,7 +71,7 @@ export default function SubmitClaim() {
                 </Field>
                 <Field label="Date of incident"><input className="input" type="date" max={today()} value={form.incidentDate} onChange={set('incidentDate')} /></Field>
                 <Field label="Location / place"><input className="input" value={form.incidentLocation} onChange={set('incidentLocation')} /></Field>
-                <Field label="Amount claimed (₹)" hint={`Up to ${money(policy.sumInsured)}`}><input className="input" type="number" min="1" value={form.claimedAmount} onChange={set('claimedAmount')} /></Field>
+                <Field label="Amount claimed (₹)" hint={`Claimable now: ${money(quote ? quote.available : policy.sumInsured)}`}><input className="input" type="number" min="1" value={form.claimedAmount} onChange={set('claimedAmount')} /></Field>
                 {policy.categoryCode === 'HEALTH' && <Field label="Hospital name"><input className="input" value={form.hospitalName} onChange={set('hospitalName')} /></Field>}
                 <Field label="Describe what happened" className="span-all" hint="At least 20 characters">
                   <textarea className="input" value={form.description} onChange={set('description')} />
@@ -69,13 +81,24 @@ export default function SubmitClaim() {
           )}
         </div>
         <div className="stack">
+          {check && (
+            <Card title="Policy validation">
+              <PolicyValidation v={check} intro="Checked as you type" />
+            </Card>
+          )}
+          {quote && (
+            <Card title="Your claim quotation">
+              <CoverMeter q={quote} />
+              <div className="mt-2"><QuoteBreakdown q={quote} /></div>
+            </Card>
+          )}
           {type && (
             <Card title="Documents you will need">
               <ul className="feature-list">{type.docs.map((d) => <li key={d}>{humanize(d)}</li>)}</ul>
               <p className="tiny muted mt-1">Keep scans or photos ready (PDF / JPG / PNG).</p>
             </Card>
           )}
-          <button className="btn btn-primary btn-block" disabled={!policy}>Submit claim</button>
+          <button className="btn btn-primary btn-block" disabled={!policy || check?.result === 'FAIL'}>Submit claim</button>
         </div>
       </form>
     </>

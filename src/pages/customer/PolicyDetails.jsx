@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { documents, policies } from '../../data/api';
 import { Alert, Card, Details, Field, Modal, PageHeader, StatusBadge, Timeline, useAction, useLoad } from '../../components/ui';
 import { date, dateTime, humanize, money } from '../../utils/format';
+import { PolicyValidation } from '../../components/Validation';
 
 /** Policy view used by customers (/dashboard/policies/:id) and admins (/admin/policies/:id). */
 export default function PolicyDetails({ admin = false }) {
@@ -92,7 +93,13 @@ export default function PolicyDetails({ admin = false }) {
             <table className="table">
               <tbody>{p.quote.breakdown.map((b) => <tr key={b.label}><td>{b.label}</td><td className="right">{money(b.amount)}</td></tr>)}</tbody>
             </table>
+            {p.quoteNumber && <p className="tiny muted mt-1">Priced from saved quote {p.quoteNumber}.</p>}
           </Card>
+          {p.validation && (
+            <Card title="Policy validation" actions={<span className="tiny muted">{dateTime(p.validation.checkedAt)}</span>}>
+              <PolicyValidation v={p.validation} />
+            </Card>
+          )}
         </div>
         <Card title="Status history">
           <Timeline items={p.history.map((h) => ({ ...h, when: dateTime(h.at) }))} />
