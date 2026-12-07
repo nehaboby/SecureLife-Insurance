@@ -11,7 +11,8 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY app ./app
 COPY knowledge ./knowledge
-COPY index ./index
+
+RUN mkdir -p /app/index && chown appuser:appuser /app/index
 
 USER appuser
 

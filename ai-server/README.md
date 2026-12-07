@@ -67,6 +67,12 @@ with `docker compose down`. The AI endpoints also start without Foundry credenti
 model-backed features require a valid `ai-server/.env`. The Compose images are published under
 the `nehaboby123` Docker Hub namespace.
 
+The generated RAG index is git-ignored and is not copied into the image. After setting Foundry
+credentials, build it in the running container with
+`docker compose exec ai-server python ingest.py --local-only`. This embeds the checked-in
+`knowledge/` documents and saves the index in the container. Re-run the command when those
+documents change; recreating the container requires rebuilding the index.
+
 ## Adding or changing documents
 
 - Put Markdown files in `knowledge/` (sections start with `## `). Optional frontmatter: `title`, `category` (LIFE, HEALTH, VEHICLE, HOME, TRAVEL), `type`.

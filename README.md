@@ -112,6 +112,8 @@ Docker Compose builds and runs the web app and optional AI server as separate co
 The web app is available at http://localhost:8080; it proxies `/api` requests to the AI server.
 The AI server is only reachable inside the Compose network. To enable its Foundry-backed
 features, copy `ai-server/.env.example` to `ai-server/.env` and set your Foundry endpoint/key.
+The AI image does not include the locally generated, git-ignored RAG index. After configuring
+Foundry, create it inside the running container with `docker compose exec ai-server python ingest.py --local-only`.
 
 ```powershell
 docker login
