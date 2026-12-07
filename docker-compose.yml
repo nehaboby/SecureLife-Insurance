@@ -1,0 +1,34 @@
+services:
+  web:
+    image: nehaboby123/securelife-web:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:80"
+    depends_on:
+      ai-server:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ai-server:
+    image: nehaboby123/securelife-ai-server:latest
+    build:
+      context: ./ai-server
+      dockerfile: Dockerfile
+    env_file:
+      - path: ./ai-server/.env
+        required: false
+    expose:
+      - "8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped

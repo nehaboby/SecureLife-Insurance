@@ -106,6 +106,42 @@ npm run build     # production build in dist\
 npm run preview   # serve the production build at http://localhost:4173
 ```
 
+## Run with Docker
+
+Docker Compose builds and runs the web app and optional AI server as separate containers.
+The web app is available at http://localhost:8080; it proxies `/api` requests to the AI server.
+The AI server is only reachable inside the Compose network. To enable its Foundry-backed
+features, copy `ai-server/.env.example` to `ai-server/.env` and set your Foundry endpoint/key.
+
+```powershell
+docker login
+docker compose build
+docker compose push
+docker compose up --build -d
+docker compose ps
+docker compose down
+```
+
+The Compose file tags the images as `nehaboby123/securelife-web:latest` and
+`nehaboby123/securelife-ai-server:latest`. Run `docker login` with an account that can
+publish to that Docker Hub namespace before pushing.
+
+### Build and publish with GitHub Actions
+
+The `.github/workflows/docker-publish.yml` workflow builds the web and AI server images
+separately. It builds without publishing on pull requests to `main`, and publishes to Docker
+Hub on pushes to `main`, `v*` tags, or a manual run. Add these repository secrets under
+**Settings → Secrets and variables → Actions**:
+
+- `DOCKERHUB_USERNAME`: Docker Hub username with permission to publish to the namespace
+- `DOCKERHUB_TOKEN`: Docker Hub access token with read/write access
+
+Push or merge to `main`, or push a version tag such as `v1.0.0`, to start the workflow.
+The default-branch image is tagged `latest`; version tags and commit SHA tags are also
+published. Pull requests only build the images, without Docker Hub login or publishing.
+
+The app's other data/API modules run in the browser and are not separate services or containers.
+
 ## AI Policy Assistant (Microsoft Foundry + RAG)
 
 The customer dashboard has an **AI Assistant** page. It needs the small Python server in `ai-server/`,

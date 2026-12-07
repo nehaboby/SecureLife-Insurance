@@ -14,6 +14,7 @@ Endpoints
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -182,9 +183,10 @@ def _line(obj: dict) -> bytes:
 
 @app.get("/api/health")
 async def health():
+    storage_status = await asyncio.to_thread(storage.check)
     return {
         "ok": True,
-        "storage": storage.check(),
+        "storage": storage_status,
         "configured": config.is_configured(),
         "indexed_chunks": len(retriever.chunks),
         "chat_model": config.CHAT_DEPLOYMENT,

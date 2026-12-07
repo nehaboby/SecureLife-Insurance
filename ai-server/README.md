@@ -49,6 +49,24 @@ npm run dev
 Log in as `customer@insurance.com` / `Customer@123` and open **AI Assistant** in the sidebar.
 Check the server alone at http://localhost:8000/api/health or http://localhost:8000/docs.
 
+## Run with Docker Compose
+
+From the project root, optionally copy `ai-server/.env.example` to `ai-server/.env` and add
+your Foundry settings, then build and start both containers:
+
+```powershell
+docker login
+docker compose build
+docker compose push
+docker compose up --build -d
+```
+
+Open http://localhost:8080. The web container proxies `/api` to the AI server, which is not
+published directly to the host. Check status with `docker compose ps` and stop both services
+with `docker compose down`. The AI endpoints also start without Foundry credentials, but
+model-backed features require a valid `ai-server/.env`. The Compose images are published under
+the `nehaboby123` Docker Hub namespace.
+
 ## Adding or changing documents
 
 - Put Markdown files in `knowledge/` (sections start with `## `). Optional frontmatter: `title`, `category` (LIFE, HEALTH, VEHICLE, HOME, TRAVEL), `type`.
