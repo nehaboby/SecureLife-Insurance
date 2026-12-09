@@ -6,7 +6,7 @@ Endpoints
                             {"type":"sources","sources":[...]}, {"type":"delta","text":"..."}, {"type":"done"}
   POST   /api/claims/assess -> AI claim assessment (recommendation only; see app/claims_ai.py)
   POST   /api/kyc/verify -> AI-assisted KYC document check + KYC policy guidance from the RAG index (app/kyc_ai.py)
-  GET    /api/agents     -> the 10 AI agents and their tools; POST /api/agents/step runs one step (app/agents.py)
+  GET    /api/agents     -> the 10 AI agents and their tools; POST /api/agents/step starts or resumes a LangGraph run (app/agent_graph.py)
   POST   /api/knowledge/reindex -> rebuilds the RAG index (this machine or X-Admin-Token only)
   POST   /api/documents/validate -> reads one claim document and checks it against the claim (app/document_ai.py)
   POST   /api/guardrails/check -> runs the prompt validation on a piece of text (no model call)
@@ -27,9 +27,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-import asyncio
 
-from . import agents, claims_ai, config, document_ai, guardrails, kyc_ai, storage
+from . import agent_graph, agents, claims_ai, config, document_ai, guardrails, kyc_ai, storage
 from .rag import Retriever, async_client
 
 app = FastAPI(title="SecureLife AI server")
@@ -378,20 +377,29 @@ async def verify_kyc(req: kyc_ai.KycRequest, request: Request):
 
 # ----------------------------------------------------------------------------- AI agents
 
+agent_graph.init(embed=_embed, retriever=retriever)
+
+
 @app.get("/api/agents")
 async def list_agents():
-    return {"agents": agents.catalog(), "configured": client is not None}
+    return {"agents": agents.catalog(), "configured": client is not None, "framework": "langgraph"}
+
+
+@app.get("/api/agents/graph")
+async def agents_graph():
+    """The agents' LangGraph graph as a Mermaid diagram."""
+    return {"mermaid": agent_graph.mermaid()}
 
 
 @app.post("/api/agents/step")
-async def agent_step(req: agents.StepRequest, request: Request):
-    """One step of an agent run. The browser runs the returned tool calls and posts the transcript back."""
+async def agent_step(req: agent_graph.StepRequest, request: Request):
+    """Starts an agent run, or resumes one with the results of the tools the browser ran."""
     if client is None:
         return JSONResponse(status_code=503, content={"detail": "The AI server is not configured. Fill in ai-server/.env and restart it."})
     if blocked := _limited("agents", request):
         return blocked
     try:
-        result = await agents.step(req, client, _embed, retriever)
+        result = await agent_graph.step(req)
     except Exception as e:  # noqa: BLE001
         msg = str(e).splitlines()[0][:300] if str(e) else type(e).__name__
         if "content_filter" in msg or "ResponsibleAIPolicyViolation" in msg:

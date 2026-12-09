@@ -180,14 +180,30 @@ Ten agents do multi-step work with the app's own tools. They prepare, check and 
 
 Staff open them under **AI Agents** (`/admin/agents`), customers under **AI Help Agents** (`/dashboard/agents`).
 
-How it works:
+How it works (LangGraph):
 
-- The AI server (`ai-server/app/agents.py`) holds each agent's instructions and its fixed list of tools, and calls the model. Knowledge search, index status and retrieval tests run on the server.
-- All other tools run in the browser (`src/data/agents.js`) as the logged-in user, so the app's normal permission checks apply. A customer agent cannot read another customer's records, and an Agent-role user cannot run admin-only actions.
+Each agent is a LangGraph `StateGraph` (`ai-server/app/agent_graph.py`); the instructions, tool lists and guardrails are in `ai-server/app/agents.py`. All 10 graphs have this shape:
+
+```mermaid
+graph TD
+  START([start]) --> agent
+  agent -- tool calls --> server_tools
+  agent -- no tool calls --> finalize
+  server_tools -- browser calls pending --> browser_tools
+  server_tools -- all answered --> agent
+  browser_tools --> agent
+  finalize --> END([end])
+```
+
+- **agent** calls the model (LangChain `ChatOpenAI` on the Foundry endpoint) with only that agent's tools. Past its step limit or token budget, the model is called without tools and must write its report.
+- **server_tools** answers knowledge search, index status and retrieval tests on the server, and refuses any tool the agent doesn't have.
+- **browser_tools** pauses the graph with `interrupt()`. The browser (`src/data/agents.js`) runs those tools as the logged-in user, so the app's normal permission checks apply, and resumes the graph with `Command(resume=…)`. A customer agent cannot read another customer's records, and an Agent-role user cannot run admin-only actions.
+- **finalize** runs the report guardrails.
+- Run state is checkpointed in SQLite (`ai-server/state/agents.sqlite`, or `AGENT_STATE_DB`). The browser only sends a thread id and tool results, never the conversation, so it cannot change what the model saw. A paused run survives an AI server restart.
 - **Reads** run straight away. **Low-risk actions** (reminders, triage notes, document checks, underwriting and settlement notes, saved quotes) run straight away and are written to the Access Log.
 - **Proposals** (request documents, fraud referral, rebuild the index, start a renewal) never run on their own. They wait in the run's panel for a person to approve or dismiss.
 - Agents never approve, reject or pay a claim, and never decide an application. A report that claims such a decision is flagged and corrected.
 - Guardrails: step limit per agent, a token budget per run, rate limiting, prompt-injection scanning of the goal and of every tool result, PII redaction in reports, and only the agent's own tools are offered to the model.
 - Every run (goal, steps, report, proposals and who decided them) is kept in the run history.
 
-Endpoints: `GET /api/agents`, `POST /api/agents/step`, `POST /api/knowledge/reindex` (admin token when `ADMIN_TOKEN` is set).
+Endpoints: `GET /api/agents`, `GET /api/agents/graph` (Mermaid drawing of the graph), `POST /api/agents/step` (start with `{agent, role, goal}`, resume with `{agent, role, threadId, results}`), `POST /api/knowledge/reindex` (admin token when `ADMIN_TOKEN` is set).

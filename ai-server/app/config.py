@@ -41,6 +41,8 @@ MAX_REQUEST_MB = int(os.getenv("MAX_REQUEST_MB", "40"))
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 KNOWLEDGE_DIR = BASE_DIR / "knowledge"
 INDEX_FILE = BASE_DIR / "index" / "index.json"
+# LangGraph checkpoints of agent runs that are waiting for the browser
+AGENT_STATE_DB = Path(os.getenv("AGENT_STATE_DB", str(BASE_DIR / "state" / "agents.sqlite")))
 
 
 def is_configured() -> bool:

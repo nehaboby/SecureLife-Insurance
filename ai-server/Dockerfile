@@ -13,7 +13,7 @@ COPY app ./app
 COPY knowledge ./knowledge
 COPY ingest.py ./
 
-RUN mkdir -p /app/index && chown appuser:appuser /app/index
+RUN mkdir -p /app/index /app/state && chown appuser:appuser /app/index /app/state
 
 USER appuser
 

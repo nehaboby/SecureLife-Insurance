@@ -1,4 +1,4 @@
-// AI agents, browser side. The AI server (ai-server/app/agents.py) holds each agent's instructions and its fixed
+// AI agents, browser side. The agents run as LangGraph graphs on the AI server (ai-server/app/agent_graph.py), which holds each agent's instructions and its fixed
 // list of tools and calls the model; this file runs the tools the model asks for, as the logged-in user, so every
 // tool goes through the same permission checks as the app's own pages.
 //
@@ -41,7 +41,6 @@ export const DEFAULT_GOALS = {
   product_advisor: '',
 };
 
-const TOKEN_BUDGET = 120000;
 const MAX_ROUNDS = 14;
 
 // ----------------------------------------------------------------------------- tool implementations
@@ -230,19 +229,27 @@ export async function runAgent(agentId, goal, { onUpdate = () => {}, signal } = 
   };
   const save = () => { agentRuns.save(run); onUpdate({ ...run, steps: [...run.steps], proposals: [...run.proposals] }); };
   save();
-  const transcript = [];
+  const trace = []; // model turns and server tool results, only to show the steps; the run state lives on the server
   const ctx = { agentName: `AI agent: ${meta.name}` };
+  let threadId = null;
+  let results = [];
 
   try {
     while (run.rounds < MAX_ROUNDS) {
       if (signal?.aborted) throw new Error('Stopped by the user');
       run.rounds += 1;
+      // The first call starts the LangGraph run; later calls resume it with the results of the tools run here.
       // eslint-disable-next-line no-await-in-loop -- each step depends on the previous one
-      const res = await agentStep({ agent: agentId, role: u.role, goal: text, transcript, tokensUsed: run.tokensUsed });
+      const res = await agentStep(threadId
+        ? { agent: agentId, role: u.role, threadId, results }
+        : { agent: agentId, role: u.role, goal: text });
+      threadId = res.threadId;
+      run.threadId = threadId;
+      results = [];
       run.tokensUsed = res.tokensUsed || run.tokensUsed;
-      transcript.push(...(res.append || []));
+      trace.push(...(res.append || []));
       (res.append || []).filter((m) => m.role === 'tool').forEach((m) => {
-        const call = transcript.flatMap((x) => x.tool_calls || []).find((c) => c.id === m.tool_call_id);
+        const call = trace.flatMap((x) => x.tool_calls || []).find((c) => c.id === m.tool_call_id);
         run.steps.push({ tool: call?.function?.name || 'server tool', effect: 'read', server: true, args: short(call?.function?.arguments || ''), ok: !/"error"/.test(m.content), summary: short(m.content) });
       });
       if (res.status === 'final') {
@@ -272,14 +279,9 @@ export async function runAgent(agentId, goal, { onUpdate = () => {}, signal } = 
             run.steps.push({ tool: call.name, effect: call.effect, args: short(call.args), ok: false, summary: e.message });
           }
         }
-        transcript.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(content ?? null).slice(0, 12000) });
+        results.push({ tool_call_id: call.id, content: JSON.stringify(content ?? null).slice(0, 12000) });
       }
       save();
-      if (run.tokensUsed > TOKEN_BUDGET) {
-        run.report = 'Stopped: the token budget for one run was used up. The steps above show what was done.';
-        run.status = 'STOPPED';
-        break;
-      }
     }
     if (run.status === 'RUNNING') { run.status = 'STOPPED'; run.report = 'Stopped: too many steps.'; }
   } catch (e) {
