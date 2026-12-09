@@ -6,6 +6,8 @@ Endpoints
                             {"type":"sources","sources":[...]}, {"type":"delta","text":"..."}, {"type":"done"}
   POST   /api/claims/assess -> AI claim assessment (recommendation only; see app/claims_ai.py)
   POST   /api/kyc/verify -> AI-assisted KYC document check + KYC policy guidance from the RAG index (app/kyc_ai.py)
+  GET    /api/agents     -> the 10 AI agents and their tools; POST /api/agents/step runs one step (app/agents.py)
+  POST   /api/knowledge/reindex -> rebuilds the RAG index (this machine or X-Admin-Token only)
   POST   /api/documents/validate -> reads one claim document and checks it against the claim (app/document_ai.py)
   POST   /api/guardrails/check -> runs the prompt validation on a piece of text (no model call)
   POST   /api/files      -> uploads a customer/claim document to Blob Storage
@@ -25,7 +27,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import claims_ai, config, document_ai, guardrails, kyc_ai, storage
+import asyncio
+
+from . import agents, claims_ai, config, document_ai, guardrails, kyc_ai, storage
 from .rag import Retriever, async_client
 
 app = FastAPI(title="SecureLife AI server")
@@ -71,7 +75,7 @@ ANSWER_TTL = 3600
 
 # Rate limits per client address (calls per minute).
 LIMITS = {"chat": guardrails.RateLimiter(20), "assess": guardrails.RateLimiter(10), "kyc": guardrails.RateLimiter(6),
-          "upload": guardrails.RateLimiter(20), "docs": guardrails.RateLimiter(30), "files": guardrails.RateLimiter(60), "check": guardrails.RateLimiter(60)}
+          "upload": guardrails.RateLimiter(20), "docs": guardrails.RateLimiter(30), "agents": guardrails.RateLimiter(90), "files": guardrails.RateLimiter(60), "check": guardrails.RateLimiter(60)}
 
 # Real file content, by the first bytes. The declared content type must match it.
 MAGIC = {"application/pdf": (b"%PDF-",), "image/png": (b"\x89PNG\r\n\x1a\n",), "image/jpeg": (b"\xff\xd8\xff",)}
@@ -370,6 +374,48 @@ async def verify_kyc(req: kyc_ai.KycRequest, request: Request):
         if "content_filter" in msg or "ResponsibleAIPolicyViolation" in msg:
             msg = "The content safety filter blocked this document."
         return JSONResponse(status_code=502, content={"detail": f"KYC check failed: {msg}"})
+
+
+# ----------------------------------------------------------------------------- AI agents
+
+@app.get("/api/agents")
+async def list_agents():
+    return {"agents": agents.catalog(), "configured": client is not None}
+
+
+@app.post("/api/agents/step")
+async def agent_step(req: agents.StepRequest, request: Request):
+    """One step of an agent run. The browser runs the returned tool calls and posts the transcript back."""
+    if client is None:
+        return JSONResponse(status_code=503, content={"detail": "The AI server is not configured. Fill in ai-server/.env and restart it."})
+    if blocked := _limited("agents", request):
+        return blocked
+    try:
+        result = await agents.step(req, client, _embed, retriever)
+    except Exception as e:  # noqa: BLE001
+        msg = str(e).splitlines()[0][:300] if str(e) else type(e).__name__
+        if "content_filter" in msg or "ResponsibleAIPolicyViolation" in msg:
+            msg = "The content safety filter blocked this step."
+        return JSONResponse(status_code=502, content={"detail": f"Agent step failed: {msg}"})
+    if result["status"] == "error":
+        return JSONResponse(status_code=400, content={"detail": result["detail"]})
+    return result
+
+
+@app.post("/api/knowledge/reindex")
+async def knowledge_reindex(request: Request):
+    """Re-embeds changed knowledge documents and reloads the index (approved by an administrator in the app)."""
+    if not _is_admin_call(request):
+        return JSONResponse(status_code=403, content={"detail": "Not allowed"})
+    if client is None:
+        return JSONResponse(status_code=503, content={"detail": "The AI server is not configured."})
+    try:
+        stats = await asyncio.to_thread(agents.reindex)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse(status_code=502, content={"detail": f"Reindex failed: {str(e).splitlines()[0][:200]}"})
+    retriever.load()
+    _answer_cache.clear()
+    return stats
 
 
 # ----------------------------------------------------------------------------- Claim document validation

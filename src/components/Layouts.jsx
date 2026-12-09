@@ -117,6 +117,7 @@ export function PublicLayout() {
 const CUSTOMER_NAV = [
   ['/dashboard', 'Overview', '🏠', true],
   ['/dashboard/assistant', 'AI Assistant', '🤖'],
+  ['/dashboard/agents', 'AI Help Agents', '🧭'],
   ['/dashboard/quotes', 'Get a Quote', '💡'],
   ['/dashboard/buy', 'Buy Insurance', '🛒'],
   ['/dashboard/policies', 'My Policies', '🛡️'],
@@ -139,6 +140,7 @@ const ADMIN_NAV = [
   ['/admin/products', 'Insurance Products', '📦'],
   ['/admin/policies', 'Policies', '🛡️'],
   ['/admin/claims', 'Claims', '📋'],
+  ['/admin/agents', 'AI Agents', '🤖'],
   ['/admin/settlements', 'Claim Settlement', '💰'],
   ['/admin/entitlements', 'Claim Entitlements', '🧮'],
   ['/admin/payments', 'Payments', '💳'],

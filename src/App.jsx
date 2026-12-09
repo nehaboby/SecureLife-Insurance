@@ -29,6 +29,7 @@ import AiAssistant from './pages/customer/AiAssistant';
 import ClaimQuote from './pages/customer/ClaimQuote';
 import PolicyQuotes from './pages/customer/PolicyQuotes';
 import Kyc from './pages/customer/Kyc';
+import AgentHelp from './pages/customer/AgentHelp';
 
 import AdminOverview from './pages/admin/Overview';
 import Customers from './pages/admin/Customers';
@@ -43,6 +44,7 @@ import ContactMessages from './pages/admin/ContactMessages';
 import DemoData from './pages/admin/DemoData';
 import Entitlements from './pages/admin/Entitlements';
 import AccessLog from './pages/admin/AccessLog';
+import Agents from './pages/admin/Agents';
 
 function NotFound() {
   return (
@@ -90,6 +92,7 @@ export default function App() {
           <Route path="uploads" element={<UploadDocuments />} />
           <Route path="notifications" element={<Notifications />} />
           <Route path="assistant" element={<AiAssistant />} />
+          <Route path="agents" element={<AgentHelp />} />
         </Route>
       </Route>
 
@@ -105,6 +108,7 @@ export default function App() {
           <Route path="settlements" element={<Settlements />} />
           <Route path="entitlements" element={<Entitlements />} />
           <Route path="access-log" element={<AccessLog />} />
+          <Route path="agents" element={<Agents />} />
           <Route path="payments" element={<Payments />} />
           <Route path="reports" element={<Reports />} />
           <Route path="messages" element={<ContactMessages />} />

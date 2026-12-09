@@ -136,6 +136,27 @@ export default function ClaimReview() {
               <div className="mt-2"><QuoteBreakdown q={quote} /></div>
             </Card>
           )}
+          {(c.triage || c.fraudReview || c.settlementCheck) && (
+            <Card title="AI agent notes" actions={<Link to="/admin/agents" className="tiny">AI Agents</Link>}>
+              <div className="stack small">
+                {c.triage && (
+                  <div><b>Triage:</b> <StatusBadge status={c.triage.priority === 'HIGH' || c.triage.priority === 'URGENT' ? 'PENDING' : 'SUBMITTED'} /> {humanize(c.triage.priority)} priority, queue {c.triage.queue}. {c.triage.notes}
+                    <div className="tiny muted">{c.triage.by} · {dateTime(c.triage.at)}</div></div>
+                )}
+                {c.fraudReview && (
+                  <div><b>Fraud referral:</b> {c.fraudReview.summary}
+                    {c.fraudReview.evidence?.length > 0 && <ul className="tiny">{c.fraudReview.evidence.map((e) => <li key={e}>{e}</li>)}</ul>}
+                    <div className="tiny muted">Proposed by {c.fraudReview.proposedBy}, approved by {c.fraudReview.approvedBy} · {dateTime(c.fraudReview.at)}</div></div>
+                )}
+                {c.settlementCheck && (
+                  <div><b>Settlement check:</b> <StatusBadge status={c.settlementCheck.result === 'OK' ? 'APPROVED' : 'PENDING'} /> {c.settlementCheck.result === 'OK' ? 'OK to pay' : 'Hold'}
+                    {c.settlementCheck.reasons?.length > 0 && <ul className="tiny">{c.settlementCheck.reasons.map((r) => <li key={r}>{r}</li>)}</ul>}
+                    <div className="tiny muted">{c.settlementCheck.by} · {dateTime(c.settlementCheck.at)}</div></div>
+                )}
+                <p className="tiny muted">Notes from AI agents help with the review. The decision stays with you.</p>
+              </div>
+            </Card>
+          )}
           <Card title="Policy validation" actions={<span className="tiny muted">policy in force, premium, cover, duplicates, KYC</span>}>
             <PolicyValidation v={policyCheck} />
             {c.policyValidation && c.policyValidation.result !== policyCheck?.result && (

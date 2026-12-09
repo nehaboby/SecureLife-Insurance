@@ -160,3 +160,34 @@ python -m uvicorn app.main:app --port 8000 --reload
 ```
 
 Then run `npm run dev` in a second terminal. The rest of the app still works without the AI server.
+
+## AI agents
+
+Ten agents do multi-step work with the app's own tools. They prepare, check and recommend; people decide.
+
+| Agent | Who | What it does |
+|---|---|---|
+| Claims intake & triage | Admin, Agent | Checks new claims, runs document checks, sets priority and queue, proposes document requests |
+| Fraud investigation | Admin | Finds duplicate files, mismatches and patterns; proposes fraud referrals with evidence |
+| Underwriting assistant | Admin | Prepares referred applications and saves a suggestion (accept, loading, exclusions) for the underwriter |
+| Renewal & retention | Admin, Agent | Finds policies due for renewal or in grace and sends personal reminders |
+| Document follow-up | Admin, Agent | Validates unchecked documents and reminds customers about missing documents and KYC |
+| Settlement & reconciliation | Admin | Checks approved claims before payment and records OK or HOLD with reasons |
+| Compliance & audit | Admin | Writes a report on staff access, security events, rejections, AI overrides and backlogs |
+| Knowledge maintenance | Admin | Checks the RAG index is current, tests retrieval, proposes a rebuild |
+| Customer service | Customer | Answers questions about the customer's own policies, claims and KYC; can start a renewal with their OK |
+| Product advisor | Customer | Recommends cover, compares real prices and saves a quote |
+
+Staff open them under **AI Agents** (`/admin/agents`), customers under **AI Help Agents** (`/dashboard/agents`).
+
+How it works:
+
+- The AI server (`ai-server/app/agents.py`) holds each agent's instructions and its fixed list of tools, and calls the model. Knowledge search, index status and retrieval tests run on the server.
+- All other tools run in the browser (`src/data/agents.js`) as the logged-in user, so the app's normal permission checks apply. A customer agent cannot read another customer's records, and an Agent-role user cannot run admin-only actions.
+- **Reads** run straight away. **Low-risk actions** (reminders, triage notes, document checks, underwriting and settlement notes, saved quotes) run straight away and are written to the Access Log.
+- **Proposals** (request documents, fraud referral, rebuild the index, start a renewal) never run on their own. They wait in the run's panel for a person to approve or dismiss.
+- Agents never approve, reject or pay a claim, and never decide an application. A report that claims such a decision is flagged and corrected.
+- Guardrails: step limit per agent, a token budget per run, rate limiting, prompt-injection scanning of the goal and of every tool result, PII redaction in reports, and only the agent's own tools are offered to the model.
+- Every run (goal, steps, report, proposals and who decided them) is kept in the run history.
+
+Endpoints: `GET /api/agents`, `POST /api/agents/step`, `POST /api/knowledge/reindex` (admin token when `ADMIN_TOKEN` is set).

@@ -131,6 +131,25 @@ export async function validateDocumentWithAi(payload) {
   return res.json();
 }
 
+async function postJson(url, payload) {
+  let res;
+  try {
+    res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  } catch {
+    throw new Error('the AI server is not running');
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    if (typeof body.detail === 'string') throw new Error(body.detail);
+    throw new Error([500, 502, 503, 504].includes(res.status) ? 'the AI server is not running' : `AI server error (${res.status})`);
+  }
+  return res.json();
+}
+
+/** One step of an AI agent run: returns tool calls for the browser to run, or the final report. */
+export const agentStep = (payload) => postJson('/api/agents/step', payload);
+export const reindexKnowledge = () => postJson('/api/knowledge/reindex', {});
+
 /** The logged-in customer's policies and claims, trimmed to what the assistant needs. */
 export function customerContext(user, policies, claims) {
   if (!user) return null;

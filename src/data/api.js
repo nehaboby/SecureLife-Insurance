@@ -25,6 +25,7 @@ const T = {
   contacts: table('contactMessages'),
   accessLog: table('accessLog'),
   quotes: table('quotes'),
+  agentRuns: table('agentRuns'),
 };
 
 const now = () => new Date().toISOString();
@@ -502,7 +503,9 @@ const PREFIX = { LIFE: 'LIF', HEALTH: 'HLT', VEHICLE: 'VEH', HOME: 'HOM', TRAVEL
 const PERIOD_MONTHS = { MONTHLY: 1, QUARTERLY: 3, HALF_YEARLY: 6, ANNUAL: 12, SINGLE: 12 };
 
 function decoratePolicy(p) {
-  return { ...p, renewable: isRenewable(p), claimable: ['ACTIVE', 'RENEWAL_PENDING'].includes(p.status) };
+  const out = { ...p, renewable: isRenewable(p), claimable: ['ACTIVE', 'RENEWAL_PENDING'].includes(p.status) };
+  if (currentUser()?.role === 'CUSTOMER') delete out.uwSuggestion; // internal underwriting note
+  return out;
 }
 
 function isRenewable(p) {
@@ -1148,6 +1151,9 @@ function decorateClaim(c) {
     delete out.aiAssessment;
     delete out.aiAssessments;
     delete out.rejectionReview;
+    delete out.triage;
+    delete out.fraudReview;
+    delete out.settlementCheck;
   }
   return out;
 }
@@ -1917,6 +1923,261 @@ export const kyc = {
     notify(userId, 'ACCOUNT', status === 'VERIFIED' ? 'KYC verified' : 'KYC not accepted',
       status === 'VERIFIED' ? 'Your identity documents have been verified.' : `Please upload your KYC document again. Reason: ${remarks.trim()}`);
     return publicUser(out);
+  },
+};
+
+// =====================================================================================
+// AI agents: data operations behind the agents' tools (src/data/agents.js). Each one checks the role of the
+// logged-in user, so an agent can never do more than the person who started it. Every write is logged.
+// =====================================================================================
+
+const AGENT_RUNS_MAX = 200;
+const OPEN_FOR_DOCS = ['SUBMITTED', 'UNDER_REVIEW', 'DOCUMENTS_REQUIRED', 'DOCUMENTS_SUBMITTED'];
+
+function claimByNumber(number) {
+  const n = String(number || '').trim();
+  const c = T.claims.where((x) => x.claimNumber === n || String(x.id) === n)[0];
+  if (!c) throw new AppError(`Claim ${n} not found`);
+  return c;
+}
+
+function policyByNumber(number) {
+  const n = String(number || '').trim();
+  const p = T.policies.where((x) => x.policyNumber === n || x.applicationNumber === n || String(x.id) === n)[0];
+  if (!p) throw new AppError(`Policy ${n} not found`);
+  return p;
+}
+
+function bankDocStatus(c) {
+  const needs = [...c.requiredDocuments, ...c.additionalDocumentsRequested].includes('CANCELLED_CHEQUE');
+  const d = c.documents.find((x) => x.documentType === 'CANCELLED_CHEQUE');
+  return { required: needs, present: !!d, validation: d?.validation?.result || null };
+}
+
+export const agentOps = {
+  claimByNumber: (n) => claimByNumber(n),
+  policyByNumber: (n) => policyByNumber(n),
+
+  notifyCustomer(agentName, customerId, title, message) {
+    const u = requireUser(['ADMIN', 'AGENT']);
+    const target = T.users.find(customerId);
+    if (!target || target.role !== 'CUSTOMER') throw new AppError('Customer not found');
+    const t = String(title || '').trim().slice(0, 120);
+    const m = String(message || '').trim().slice(0, 800);
+    if (!t || m.length < 10) throw new AppError('A reminder needs a title and a message');
+    notify(target.id, 'ACCOUNT', t, m);
+    logAccess(u, 'NOTIFY', 'ACCOUNT', target.customerCode, target.id, 'ALLOWED', `${agentName}: ${t}`);
+    return { sent: true, to: target.fullName };
+  },
+
+  setClaimTriage(agentName, number, { priority, queue, notes }) {
+    const u = requireUser(['ADMIN', 'AGENT']);
+    const c = claimByNumber(number);
+    if (!['LOW', 'NORMAL', 'HIGH', 'URGENT'].includes(priority)) throw new AppError('Priority must be LOW, NORMAL, HIGH or URGENT');
+    c.triage = { priority, queue: String(queue || 'standard').slice(0, 60), notes: String(notes || '').slice(0, 600), by: agentName, startedBy: u.fullName, at: now() };
+    logAccess(u, 'TRIAGE', 'CLAIM', c.claimNumber, c.customerId, 'ALLOWED', `${agentName}: ${priority} / ${c.triage.queue}`);
+    saveClaim(c);
+    return { claimNumber: c.claimNumber, triage: c.triage };
+  },
+
+  setUnderwritingNote(agentName, number, note) {
+    const u = requireUser(['ADMIN']);
+    const p = policyByNumber(number);
+    p.uwSuggestion = {
+      suggestion: note.suggestion, loadingPercent: Number(note.loadingPercent) || 0, exclusions: (note.exclusions || []).slice(0, 6),
+      reasons: String(note.reasons || '').slice(0, 1200), by: agentName, at: now(),
+    };
+    logAccess(u, 'UNDERWRITING_NOTE', 'POLICY', p.applicationNumber, p.customerId, 'ALLOWED', `${agentName}: ${note.suggestion}`);
+    savePolicy(p);
+    return { number: p.applicationNumber, suggestion: p.uwSuggestion.suggestion };
+  },
+
+  setSettlementCheck(agentName, number, { result, reasons }) {
+    const u = requireUser(['ADMIN']);
+    const c = claimByNumber(number);
+    if (!['APPROVED', 'PROCESSING'].includes(c.status)) throw new AppError(`Claim ${c.claimNumber} is not waiting for payment`);
+    c.settlementCheck = { result: result === 'OK' ? 'OK' : 'HOLD', reasons: (reasons || []).map((r) => String(r).slice(0, 200)).slice(0, 8), by: agentName, at: now() };
+    logAccess(u, 'SETTLEMENT_CHECK', 'CLAIM', c.claimNumber, c.customerId, 'ALLOWED', `${agentName}: ${c.settlementCheck.result}`);
+    saveClaim(c);
+    return { claimNumber: c.claimNumber, result: c.settlementCheck.result };
+  },
+
+  /** Approving a fraud-referral proposal: the claim is flagged for the fraud team (its status does not change). */
+  referToFraud(number, { summary, evidence }, agentName) {
+    const u = requireUser(['ADMIN']);
+    const c = claimByNumber(number);
+    c.fraudReview = { status: 'REFERRED', summary: String(summary || '').slice(0, 1000), evidence: (evidence || []).slice(0, 10), proposedBy: agentName, approvedBy: u.fullName, at: now() };
+    c.history = [...c.history, { from: c.status, to: c.status, by: u.id, byRole: u.role, remarks: 'Referred to the fraud team for investigation', at: now() }];
+    logAccess(u, 'FRAUD_REFERRAL', 'CLAIM', c.claimNumber, c.customerId, 'ALLOWED', summary?.slice(0, 120) || '');
+    return saveClaim(c);
+  },
+
+  customerSummary(customerId) {
+    const u = requireUser(['ADMIN', 'AGENT']);
+    const x = T.users.find(customerId);
+    if (!x || x.role !== 'CUSTOMER') throw new AppError('Customer not found');
+    logAccess(u, 'VIEW', 'CUSTOMER', x.customerCode, x.id);
+    return {
+      customerId: x.id, customerCode: x.customerCode, name: x.fullName, age: x.dateOfBirth ? ageOn(x.dateOfBirth) : null,
+      city: x.city || null, occupation: x.occupation || null, kycStatus: x.kycStatus, customerSince: x.createdAt?.slice(0, 10),
+      policies: T.policies.where((p) => p.customerId === x.id).map((p) => ({
+        number: p.policyNumber || p.applicationNumber, product: p.productName, category: p.categoryCode, status: p.status,
+        sumInsured: p.sumInsured, startDate: p.startDate, endDate: p.endDate, insured: p.insured?.name,
+      })),
+      claims: T.claims.where((c) => c.customerId === x.id).map((c) => ({
+        claimNumber: c.claimNumber, type: claimType(c.claimType)?.label, status: c.status, incidentDate: c.incidentDate,
+        claimed: c.claimedAmount, approved: c.approvedAmount, filed: c.createdAt.slice(0, 10), policyNumber: c.policyNumber,
+      })),
+    };
+  },
+
+  documentGaps() {
+    requireUser(['ADMIN', 'AGENT']);
+    return T.claims.where((c) => OPEN_FOR_DOCS.includes(c.status)).map((c) => ({
+      claimNumber: c.claimNumber, customerId: c.customerId, customerName: c.customerName, status: c.status, filed: c.createdAt.slice(0, 10),
+      missingDocuments: missingDocuments(c),
+      unchecked: c.documents.filter((d) => !d.validation || d.validation.unavailable).map((d) => d.fileName),
+      needsReview: c.documents.filter((d) => d.validation?.result === 'REVIEW' && !d.validation.unavailable).map((d) => `${d.fileName}: ${d.validation.summary}`),
+      triage: c.triage?.queue || null,
+    })).filter((g) => g.missingDocuments.length || g.unchecked.length || g.needsReview.length || g.status === 'DOCUMENTS_SUBMITTED' || !g.triage);
+  },
+
+  kycPending() {
+    requireUser(['ADMIN', 'AGENT']);
+    return T.users.where((x) => x.role === 'CUSTOMER' && x.active && x.kycStatus !== 'VERIFIED').map((x) => ({
+      customerId: x.id, name: x.fullName, kycStatus: x.kycStatus || 'PENDING', submitted: x.kyc?.submittedAt?.slice(0, 10) || null,
+      remarks: x.kyc?.remarks || null, aiSummary: x.kyc?.ai?.summary || null,
+    }));
+  },
+
+  duplicateFiles() {
+    requireUser(['ADMIN']);
+    const groups = {};
+    T.documents.where((d) => d.sha256 && d.ownerType === 'CLAIM').forEach((d) => {
+      (groups[d.sha256] ||= []).push(d);
+    });
+    return Object.values(groups).map((docs) => {
+      const claimsUsing = [...new Set(docs.map((d) => T.claims.find(d.referenceId)?.claimNumber).filter(Boolean))];
+      return { fileName: docs[0].fileName, documentType: docs[0].documentType, claims: claimsUsing,
+        customers: [...new Set(docs.map((d) => users.name(d.ownerUserId)))] };
+    }).filter((g) => g.claims.length > 1);
+  },
+
+  applicationsForReview() {
+    requireUser(['ADMIN']);
+    return T.policies.where((p) => p.status === 'UNDER_REVIEW').map((p) => ({
+      number: p.applicationNumber, customerId: p.customerId, customerName: p.customerName, product: p.productName, productCode: p.productCode,
+      category: p.categoryCode, sumInsured: p.sumInsured, insured: p.insured, riskDetails: p.riskDetails, premium: p.premiumAmount,
+      referral: p.validation?.warnings || (p.history || []).filter((h) => h.to === 'UNDER_REVIEW').map((h) => h.remarks),
+      customerKyc: T.users.find(p.customerId)?.kycStatus, existingNote: p.uwSuggestion || null,
+    }));
+  },
+
+  renewalsDue() {
+    requireUser(['ADMIN', 'AGENT']);
+    return T.policies.where((p) => p.status === 'RENEWAL_PENDING' || isRenewable(p)).map((p) => ({
+      policyNumber: p.policyNumber, customerId: p.customerId, customerName: p.customerName, product: p.productName, category: p.categoryCode,
+      status: p.status, endDate: p.endDate, graceEndsOn: p.endDate ? addDays(p.endDate, GRACE_DAYS) : null,
+      premium: p.premiumAmount, frequency: p.paymentFrequency, sumInsured: p.sumInsured,
+      remindedRecently: T.notifications.where((n) => n.userId === p.customerId && /renew/i.test(n.title) && n.createdAt >= addDays(today(), -7)).length > 0,
+    }));
+  },
+
+  settlementQueue() {
+    requireUser(['ADMIN']);
+    return T.claims.where((c) => ['APPROVED', 'PROCESSING'].includes(c.status)).map((c) => {
+      const p = T.policies.find(c.policyId);
+      let q = null;
+      try { q = p ? quoteFor(p, { claimType: c.claimType, claimedAmount: c.claimedAmount, incidentDate: c.incidentDate, excludeClaimId: c.id }) : null; } catch { /* reported below */ }
+      return {
+        claimNumber: c.claimNumber, customerName: c.customerName, status: c.status, claimed: c.claimedAmount, approved: c.approvedAmount,
+        estimatedPayable: q?.estimatedPayable ?? null, coverAvailable: q?.available ?? null,
+        kycStatus: T.users.find(c.customerId)?.kycStatus, bankDocument: bankDocStatus(c),
+        duplicateFiles: c.documents.filter((d) => d.duplicateOf).map((d) => `${d.fileName} (also on ${d.duplicateOf})`),
+        documentsNeedingReview: c.documents.filter((d) => d.validation?.result === 'REVIEW').map((d) => d.fileName),
+        previousCheck: c.settlementCheck || null,
+      };
+    });
+  },
+
+  complianceSnapshot(days = 7) {
+    requireUser(['ADMIN']);
+    const since = new Date(Date.now() - Math.min(Math.max(Number(days) || 7, 1), 90) * 86400000).toISOString();
+    const log = T.accessLog.where((r) => r.at >= since);
+    const staffViews = log.filter((r) => ['ADMIN', 'AGENT'].includes(r.actorRole) && r.action === 'VIEW');
+    const byActor = {};
+    staffViews.forEach((r) => { byActor[r.actorName] = (byActor[r.actorName] || 0) + 1; });
+    const hour = (iso) => new Date(iso).getHours();
+    const allClaims = T.claims.all();
+    const rejected = allClaims.filter((c) => c.status === 'REJECTED' || (c.history || []).some((h) => h.to === 'REJECTED' && h.at >= since));
+    const overrides = allClaims.filter((c) => c.aiAssessment && ['APPROVED', 'PROCESSING', 'SETTLED', 'REJECTED'].includes(c.status)
+      && ((c.aiAssessment.recommendation === 'REJECT' && c.status !== 'REJECTED') || (c.aiAssessment.recommendation === 'APPROVE' && c.status === 'REJECTED')));
+    const stuck = allClaims.filter((c) => OPEN_CLAIM_STATUSES.includes(c.status) && ((c.history || []).at(-1)?.at || c.createdAt) < addDays(today(), -7));
+    return {
+      period: { from: since.slice(0, 10), to: today() },
+      staffRecordViews: { total: staffViews.length, byStaff: byActor, kycDocumentViews: log.filter((r) => r.recordType === 'KYC_DOCUMENT').length,
+        outsideOfficeHours: staffViews.filter((r) => hour(r.at) < 8 || hour(r.at) >= 20).map((r) => `${r.actorName} ${r.recordType} ${r.recordId} ${r.at.slice(0, 16)}`).slice(0, 20) },
+      refusedAccess: log.filter((r) => r.outcome === 'DENIED' && r.recordType !== 'ACCOUNT').map((r) => `${r.actorName} (${r.actorRole}) ${r.action} ${r.recordType} ${r.recordId || ''}: ${r.detail}`).slice(0, 20),
+      securityEvents: {
+        failedLogins: log.filter((r) => r.action === 'LOGIN_FAILED').length,
+        lockouts: log.filter((r) => r.action === 'ACCOUNT_LOCKED').map((r) => `${r.ownerId ? users.name(r.ownerId) : '-'} at ${r.at.slice(0, 16)}`),
+        unlocks: log.filter((r) => r.action === 'UNLOCK').length,
+      },
+      rejections: rejected.map((c) => ({ claimNumber: c.claimNumber, reason: c.rejectionReason || '(none)', reasonLength: (c.rejectionReason || '').length,
+        aiRecommended: c.aiAssessment?.recommendation || null, officerConfirmedReview: !!c.rejectionReview })),
+      aiOverrides: overrides.map((c) => ({ claimNumber: c.claimNumber, ai: c.aiAssessment.recommendation, final: c.status })),
+      stuckClaims: stuck.map((c) => ({ claimNumber: c.claimNumber, status: c.status, lastChange: ((c.history || []).at(-1)?.at || c.createdAt).slice(0, 10) })),
+      kycBacklog: T.users.where((x) => x.kycStatus === 'UNDER_REVIEW').map((x) => ({ name: x.fullName, since: x.kyc?.submittedAt?.slice(0, 10) })),
+      agentActions: log.filter((r) => /:/.test(r.detail || '') && ['NOTIFY', 'TRIAGE', 'UNDERWRITING_NOTE', 'SETTLEMENT_CHECK', 'FRAUD_REFERRAL'].includes(r.action)).length,
+    };
+  },
+
+  pricePlans(category, req) {
+    requireUser();
+    return catalog.products({ category }).map((p) => {
+      const termYears = Math.min(Math.max(Number(req.termYears) || p.minTermYears, p.minTermYears), p.maxTermYears);
+      try {
+        const q = calculatePremium(p, { sumInsured: req.sumInsured, termYears, age: req.age ?? 35, smoker: !!req.smoker, members: req.members || 1,
+          vehicleAge: req.vehicleAge ?? 1, tripDays: req.tripDays ?? 7, paymentFrequency: 'ANNUAL', riders: [] });
+        return { productCode: p.code, product: p.name, annualPremium: q.totalAnnualPremium, termYears, features: p.features.slice(0, 4) };
+      } catch (e) {
+        return { productCode: p.code, product: p.name, notAvailable: e.message };
+      }
+    }).sort((a, b) => (a.notAvailable ? 1 : 0) - (b.notAvailable ? 1 : 0) || (a.annualPremium || 0) - (b.annualPremium || 0));
+  },
+};
+
+/** Agent run history: the goal, every tool call, the report and the proposals waiting for a person. */
+export const agentRuns = {
+  save(run) {
+    const u = requireUser();
+    const rows = T.agentRuns.all().filter((r) => r.id !== run.id);
+    rows.push({ ...run, startedById: run.startedById ?? u.id, startedBy: run.startedBy || u.fullName, startedByRole: run.startedByRole || u.role });
+    T.agentRuns.replaceAll(rows.slice(-AGENT_RUNS_MAX));
+    return run;
+  },
+  list({ agent = '' } = {}) {
+    const u = requireUser();
+    return T.agentRuns.where((r) => (!agent || r.agent === agent) && (u.role === 'ADMIN' || r.startedById === u.id))
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  },
+  get(id) {
+    const u = requireUser();
+    const r = T.agentRuns.find(id);
+    if (!r || (u.role !== 'ADMIN' && r.startedById !== u.id)) throw new AppError('Agent run not found');
+    return r;
+  },
+  setProposal(runId, proposalId, changes) {
+    const r = agentRuns.get(runId);
+    r.proposals = r.proposals.map((p) => (p.id === proposalId ? { ...p, ...changes } : p));
+    T.agentRuns.update(runId, { proposals: r.proposals });
+    return r;
+  },
+  pendingCount() {
+    const u = currentUser();
+    if (!u) return 0;
+    return T.agentRuns.where((r) => u.role === 'ADMIN' || r.startedById === u.id)
+      .reduce((n, r) => n + (r.proposals || []).filter((p) => p.status === 'PENDING').length, 0);
   },
 };
 

@@ -95,6 +95,17 @@ export default function PolicyDetails({ admin = false }) {
             </table>
             {p.quoteNumber && <p className="tiny muted mt-1">Priced from saved quote {p.quoteNumber}.</p>}
           </Card>
+          {admin && p.uwSuggestion && (
+            <Card title="AI underwriting suggestion" actions={<span className="tiny muted">{p.uwSuggestion.by} · {dateTime(p.uwSuggestion.at)}</span>}>
+              <Details items={[
+                { label: 'Suggestion', value: humanize(p.uwSuggestion.suggestion) },
+                p.uwSuggestion.loadingPercent > 0 && { label: 'Premium loading', value: `${p.uwSuggestion.loadingPercent}%` },
+                p.uwSuggestion.exclusions?.length > 0 && { label: 'Exclusions', value: p.uwSuggestion.exclusions.join(', ') },
+              ]} />
+              <p className="info-box small mt-1 pre">{p.uwSuggestion.reasons}</p>
+              <p className="tiny muted mt-1">A suggestion only. The underwriter makes the decision.</p>
+            </Card>
+          )}
           {p.validation && (
             <Card title="Policy validation" actions={<span className="tiny muted">{dateTime(p.validation.checkedAt)}</span>}>
               <PolicyValidation v={p.validation} />
